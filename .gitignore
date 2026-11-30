@@ -12,3 +12,6 @@ coverage/
 .config/
 dist/
 release/
+
+# ZCode 会话工作目录
+.zcode/
