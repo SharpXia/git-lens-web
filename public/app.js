@@ -6905,6 +6905,10 @@
       select.addEventListener('change', () => {
         localStorage.setItem(REMOTE_AUTO_FETCH_STORAGE_KEY, select.value);
         scheduleGlobalAutoRefresh();
+        // 档位变更立即应用一次静默刷新：调快档位的意图通常是马上拿到新数据，
+        // 且时间戳立刻更新可即时确认新档位已生效；从切换时刻按新周期重排。
+        // 切到「从不」只停止周期不触发；上一轮未结束时由互斥锁跳过本轮
+        if (select.value !== 'off') runGlobalRefresh({ silent: true, withFetch: true });
         if (isDesktop && typeof window.gitLens?.broadcastAutoRefreshSetting === 'function') {
           try {
             window.gitLens.broadcastAutoRefreshSetting(select.value);
