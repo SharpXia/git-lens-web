@@ -2836,12 +2836,14 @@ html[data-theme="macos"] .tab-btn.active {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
 }
 
-/* 列表选中行：系统蓝填充白字 */
+/* 列表选中行：系统蓝填充白字（macOS 专属）。
+   此前 name 一行丢失主题前缀，白色硬编码泄漏到全部主题——亮色主题下白字
+   配浅底不可读；非 macOS 主题选中行文字统一回落主题文本色（亮色近黑/暗色近白） */
 html[data-theme="macos"] .repo-item.selected {
   background: var(--accent);
   border-left: none;
 }
-.repo-item.selected .repo-item-name,
+html[data-theme="macos"] .repo-item.selected .repo-item-name,
 html[data-theme="macos"] .repo-item.selected .repo-item-group { color: #ffffff; }
 html[data-theme="macos"] .repo-item.selected .star-icon { color: rgba(255, 255, 255, 0.9); }
 
