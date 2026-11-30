@@ -45,7 +45,7 @@ async function createFixture(root) {
   return { repo, repos };
 }
 
-test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、静默刷新与前台补刷', { timeout: 120000 }, async t => {
+test('桌面全局刷新：启动首次刷新、手动刷新保位、胶囊反馈、⌘R 软刷新与档位跨标签同步', { timeout: 150000 }, async t => {
   const runId = makeRunId();
   const root = await createQaRoot(runId);
   let app;
@@ -109,6 +109,12 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
   collectErrors(page);
   collectErrors(pageMr);
   await pollUntilAsync(() => page.evaluate(() => document.querySelectorAll('#wtList .list-item').length > 0), 15000);
+  // 等启动首次静默刷新（含后台标签各自一次）跑完再进入手动刷新用例，
+  // 避免与全局刷新互斥锁撞车；时间戳出现即代表本轮已完成
+  await pollUntilAsync(async () => {
+    const text = await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '');
+    return /^上次同步 \d{2}:\d{2}:\d{2}$/.test(text);
+  }, 20000, { describe: '启动首次静默刷新应自动完成并更新时间戳' });
 
   /* ---- 手动「全量刷新」：不清列表、页面滚动位置保持、胶囊与按钮忙碌态复原 ---- */
   const worktreeCount = await page.evaluate(() => document.querySelectorAll('#wtList .list-item').length);
@@ -179,7 +185,7 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
     '远端 Tab 静默刷新后滚动位置应保持'
   );
 
-  /* ---- 档位持久化与前台补刷：旧 localStorage 键沿用，回到前台立即静默同步 ---- */
+  /* ---- 档位持久化：旧 localStorage 键沿用；reload 后启动首次刷新自动完成 ---- */
   await page.evaluate(() => localStorage.setItem('git_lens_remote_auto_fetch', '1m'));
   await page.reload();
   await pollUntilAsync(() => page.evaluate(() => document.querySelectorAll('#wtList .list-item').length > 0), 15000);
@@ -188,14 +194,11 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
     '1m',
     '旧键档位应恢复到全局自动刷新下拉'
   );
-  await page.evaluate(() => {
-    lastGlobalRefreshAt = 0; // 强制满足「距上次同步超过一个周期」
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
+  // reload 即重新启动页面：启动首次静默刷新（不依赖档位周期）应自动完成并更新时间戳
   await pollUntilAsync(async () => {
     const text = await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '');
-    return /\d{2}:\d{2}:\d{2}$/.test(text) && text !== '';
-  }, 15000, { describe: '回到前台应触发一次静默补刷并更新时间戳' });
+    return /^上次同步 \d{2}:\d{2}:\d{2}$/.test(text);
+  }, 20000, { describe: '启动首次静默刷新应自动完成并更新时间戳' });
 
   /* ---- 菜单 ⌘R 软刷新通道：主进程触发页面内静默刷新，不走整页重载 ----
      模拟菜单动作的实际效果（accelerator → click → wc.send）：向应用页视图

@@ -1453,7 +1453,12 @@
       renderRepoDropdownList();
       updateDocumentIdentity();
       syncStateToUrl(true);
-      inspectRepo(repoPath);
+      inspectRepo(repoPath).then(() => {
+        // 切换项目即主动静默刷新一次：加载态的全量拉取之后，再静默 fetch 远端并
+        // 差异合并一遍全套数据（含远端/本地清单与 MR），保证切过来就是最新状态。
+        // 服务端批量 fetch 节流窗口对多标签页/与自动刷新 tick 去重
+        runGlobalRefresh({ silent: true, withFetch: true });
+      });
     }
 
     function switchTab(tab, pushHistory = true) {
@@ -1624,6 +1629,7 @@
         }
         isRestoringHistory = false;
         syncStateToUrl(false);
+        bootstrapSilentRefresh();
       } else {
         currentRepo = '';
         currentWorktrees = [];
@@ -6543,7 +6549,7 @@
     /* ================= 全局刷新（手动静默全局刷新 + 全局自动刷新） ================= */
 
     // 全局刷新互斥锁：手动与自动共用同一执行体，避免并发拉取时差异合并互相覆盖；
-    // lastGlobalRefreshAt 记录最近一次成功同步时间，供回到前台补刷与「上次同步」展示使用
+    // lastGlobalRefreshAt 记录最近一次成功同步时间，供「上次同步」展示使用
     let globalRefreshing = false;
     let globalAutoRefreshTimer = null;
     let lastGlobalRefreshAt = 0;
@@ -6571,17 +6577,33 @@
       meta.textContent = `上次同步 ${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`;
     }
 
+    // 应用启动后的首次静默刷新只执行一次（loadProjects 成功、currentRepo 确定
+    // 后触发）：让所有已打开标签页——包括尚未被切换到的后台标签页——不等第一个
+    // 自动刷新周期就各自静默刷新一遍基线数据并批量同步远端
+    let bootstrappedRefreshDone = false;
+
     /**
-     * 静默同步「已打开标签页对应仓库」的远端（仅自动刷新使用）。
+     * 启动首次静默刷新入口：仅页面首次加载成功后触发一次，后续 loadProjects
+     * 调用（服务恢复、扫描目录保存等）不再重复。
+     */
+    function bootstrapSilentRefresh() {
+      if (bootstrappedRefreshDone || !currentRepo) return;
+      bootstrappedRefreshDone = true;
+      runGlobalRefresh({ silent: true, withFetch: true });
+    }
+
+    /**
+     * 静默同步「已打开标签页对应仓库」的远端（自动刷新与启动首次刷新使用）。
      * 桌面模式：取标签页仓库列表经 /api/fetch-remotes-batch 批量 fetch——
      * 可见标签页的 tick 会替后台标签页把远端拉新（后台标签被节流不跑 tick）；
-     * 服务端节流窗口取自动刷新档位间隔，多标签页同一窗口内只刷一次。
      * 浏览器模式无标签页概念，退化为仅刷新当前仓库。
+     * 服务端节流窗口取 max(自动刷新档位间隔, 30s)：下限保证多页面同时触发
+     * （启动恢复、各自切项目）时同一仓库只 fetch 一次，不会因并发触发 git 锁冲突。
      * git 层失败（网络/凭据/无远端）不提示，结果由紧随其后的清单拉取体现。
      */
     async function fetchOpenTabsRemotesSilently() {
       const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
-      const minIntervalMs = GLOBAL_AUTO_REFRESH_INTERVALS[mode] || 0;
+      const minIntervalMs = Math.max(GLOBAL_AUTO_REFRESH_INTERVALS[mode] || 0, 30 * 1000);
       try {
         let endpoint = '/api/fetch-remotes';
         const body = { repoPath: currentRepo };
@@ -6674,8 +6696,9 @@
     /* 全局自动刷新：按所选频率链式排队；到点静默刷新当前仓库全部可刷新内容，
        并替全部「已打开标签页」批量同步远端（后台标签页被节流不跑 tick，
        由前台标签页代劳；服务端节流窗口保证多标签页不重复 fetch）。
-       页面不可见或服务已知中断时跳过本 tick（不请求但保持队列），
-       切回本标签页时由 visibilitychange 按周期补刷 */
+       保鲜基线由三处入口共同构成：启动首次刷新（bootstrapSilentRefresh，含后台
+       标签）、标签内切换项目后的静默刷新、本周期 tick；页面不可见或服务已知中断
+       时跳过本 tick（不请求但保持队列） */
     function scheduleGlobalAutoRefresh() {
       if (globalAutoRefreshTimer) {
         clearTimeout(globalAutoRefreshTimer);
@@ -6742,19 +6765,9 @@
       scheduleGlobalAutoRefresh();
     }
 
-    // 标签页切回前台（Electron 标签切换 / 浏览器标签切回）时，若距上次成功同步
-    // 已超过一个刷新周期，立即补一次静默刷新——后台期间 tick 全部被跳过，
-    // 切回瞬间的这次补刷保证用户「第一次切到该项目」看到的就是最新数据；
-    // 刚同步过（未超周期）则不重复刷，避免无谓请求
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden || !currentRepo || serviceKnownDown || globalRefreshing) return;
-      const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
-      const interval = GLOBAL_AUTO_REFRESH_INTERVALS[mode];
-      if (!interval) return;
-      if (Date.now() - lastGlobalRefreshAt >= interval) {
-        runGlobalRefresh({ silent: true, withFetch: true });
-      }
-    });
+    // 标签页切换不做主动刷新：后台标签在启动时已刷过基线，远端引用由前台标签页
+    // 的自动刷新 tick 持续代为拉新（写盘），切回时数据无需重刷；需要最新视图时
+    // 用户可按 ⌘R 走静默刷新
 
     /* 合并前的新鲜度检查：距上次 fetch 超过阈值（或从未 fetch）时给出三选项——
        先刷新再合并（主按钮）/ 用当前快照直接合并（第三按钮）/ 取消合并。
