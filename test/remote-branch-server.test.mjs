@@ -328,3 +328,50 @@ test('POST /api/merge-ref 透传 refType 并校验取值', async (t) => {
   assert.equal(asRemote.status, 409);
   assert.ok(/已包含/.test(asRemote.body.error));
 });
+
+test('POST /api/fetch-remotes-batch 批量刷新指定仓库并按窗口节流', async (t) => {
+  const { request } = await startServer(t);
+  const { root, repo } = await makeFixture(t);
+  // 登记扫描目录：清单外路径必须被交集过滤忽略
+  const saved = await request('POST', '/api/scan-directories', { directories: [root] });
+  assert.equal(saved.body.ok, true);
+
+  const unknownPath = path.join(os.tmpdir(), 'git-lens-batch-不在清单内的仓库');
+  const first = await request('POST', '/api/fetch-remotes-batch', {
+    repos: [repo, unknownPath, 'not-a-string', null],
+    minIntervalMs: 0
+  });
+  assert.equal(first.body.ok, true);
+  assert.equal(first.body.skipped, false);
+  assert.equal(first.body.total, 1, '清单外与非字符串路径应被忽略');
+  assert.equal(first.body.okCount, 1);
+  assert.equal(first.body.failedCount, 0);
+
+  // 节流窗口内的重复调用直接跳过（多标签页共享同一服务端窗口去重）
+  const second = await request('POST', '/api/fetch-remotes-batch', { repos: [repo], minIntervalMs: 60000 });
+  assert.equal(second.body.ok, true);
+  assert.equal(second.body.skipped, true);
+
+  // 不带节流窗口（minIntervalMs=0）不跳过
+  const third = await request('POST', '/api/fetch-remotes-batch', { repos: [repo] });
+  assert.equal(third.body.ok, true);
+  assert.equal(third.body.skipped, false);
+  assert.equal(third.body.total, 1);
+});
+
+test('POST /api/fetch-remotes-batch 无远端仓库计入失败不影响其余', async (t) => {
+  const { request } = await startServer(t);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'git-lens-batch-no-remote-'));
+  tempRoots.push(root);
+  const noRemote = path.join(root, 'no-remote');
+  await execGit('git', ['init', '-q', '-b', 'main', noRemote], { env: GIT_ENV });
+  const saved = await request('POST', '/api/scan-directories', { directories: [root] });
+  assert.equal(saved.body.ok, true);
+
+  const res = await request('POST', '/api/fetch-remotes-batch', { repos: [noRemote] });
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.total, 1);
+  assert.equal(res.body.okCount, 0);
+  assert.equal(res.body.failedCount, 1);
+  assert.match(res.body.results[0].output, /没有配置任何远端/);
+});

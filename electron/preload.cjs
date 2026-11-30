@@ -46,6 +46,15 @@ const gitLens = {
   },
 
   /**
+   * 读取已打开标签页当前访问的仓库路径列表（去重，保持标签顺序）。
+   * 供全局自动刷新批量同步远端使用；URL 尚无 repo 参数的标签不计入。
+   * @returns {Promise<string[]>} 仓库绝对路径列表
+   */
+  getOpenTabRepos() {
+    return ipcRenderer.invoke('git-lens:get-open-tab-repos');
+  },
+
+  /**
    * 打开原生目录选择对话框。
    * @returns {Promise<string|null>} 选择的目录绝对路径；取消返回 null
    */
@@ -100,6 +109,58 @@ const gitLens = {
       mode: theme.mode === 'light' ? 'light' : 'dark',
       accent: typeof theme.accent === 'string' ? theme.accent : null,
     });
+  },
+
+  /**
+   * 广播全局自动刷新档位变更给其他标签页（档位是所有标签页共用的配置）。
+   * @param {string} value - 档位 id（'off' 或频率档位）
+   * @returns {void} 经主进程转发，不回发给发送方
+   */
+  broadcastAutoRefreshSetting(value) {
+    if (typeof value !== 'string') {
+      throw new TypeError('gitLens.broadcastAutoRefreshSetting 的参数必须是字符串');
+    }
+    ipcRenderer.send('git-lens-app:auto-refresh-setting-changed', value);
+  },
+
+  /**
+   * 订阅其他标签页发来的全局自动刷新档位变更。
+   * @param {(value: string) => void} callback - 档位回调
+   * @returns {() => void} 取消订阅函数
+   */
+  onAutoRefreshSettingChanged(callback) {
+    assertFunction(callback, 'onAutoRefreshSettingChanged');
+    const listener = (_event, value) => {
+      try {
+        callback(value);
+      } catch {
+        // 页面回调异常不应影响 IPC 链路，也不暴露到主进程
+      }
+    };
+    ipcRenderer.on('git-lens:auto-refresh-setting-changed', listener);
+    return () => {
+      ipcRenderer.removeListener('git-lens:auto-refresh-setting-changed', listener);
+    };
+  },
+
+  /**
+   * 订阅菜单 ⌘R 触发的软刷新（页面内静默全局刷新，非整页重载）。
+   * @param {() => void} callback - 触发回调
+   * @returns {() => void} 取消订阅函数
+   */
+  onTriggerSoftRefresh(callback) {
+    assertFunction(callback, 'onTriggerSoftRefresh');
+    const listener = () => {
+      try {
+        callback();
+      } catch {
+        // 页面回调异常不应影响 IPC 链路，也不暴露到主进程
+      }
+    };
+    ipcRenderer.on('git-lens:trigger-soft-refresh', listener);
+    return () => {
+      ipcRenderer.removeListener('git-lens:trigger-soft-refresh', listener);
+    };
   },
 };
 

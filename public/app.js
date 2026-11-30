@@ -425,6 +425,21 @@
     let diffToolbarResizeObserver = null;
     const diffFindState = { open: false, query: '', matches: [], index: -1 };
 
+    /* §Diff 上下文扩展预览：hunk 间未显示区域的按需展开（每次 +20 行） */
+    const DIFF_EXPAND_STEP = 20;      // 每次点击扩增的行数
+    const DIFF_EXPAND_MAX_COUNT = 500; // 与 /api/file-lines 的 count 上限保持一致
+    /**
+     * 扩展状态表：key = `${scene}::${revisionBase}::${filePath}`。
+     * 值结构：
+     * - ranges: [[start,end]] 已通过加号扩展显示的行区间（新文件行号，1-based 闭区间）
+     * - totalLines: 目标版本总行数；null 表示尚未探明（meta 请求进行中/失败）
+     * - unexpandable: 内容读取被拒（超大/二进制/404）时置 true，渲染时不再出加号
+     * - linesCache: Map<start, string[]> 已拉取的行片段，按请求起点缓存
+     * - contentSource: {repoPath, filePath, revision, worktreePath} 行内容读取方式
+     * - renderArgs: 重渲染 body 所需的原始入参（file/sourceRef/targetRef/...）
+     */
+    const diffExpandState = new Map();
+
     // 本地 Merge Request 状态
     let mrStatusFilter = 'all';  // MR 面板状态筛选：all | open | merged | rejected | canceled
     let mergeRequestsCache = []; // 最近一次成功拉取的 MR 列表
@@ -459,11 +474,17 @@
     };
     let switchBranchPicker = null; // 切换分支弹层的可搜索选择器
 
-    // 自动刷新远端：频率档位与 localStorage 键；定时器在远端 Tab 激活时静默 fetch
+    // 全局自动刷新：频率档位与 localStorage 键；定时器静默刷新当前仓库全部可刷新内容
+    // （含 fetch 远端）。localStorage 键沿用旧「远端自动刷新」键，旧用户的已选档位
+    // 无缝升级为全局刷新语义（旧档位 30s/10m/1h 全部兼容，另补充 1m/5m 两档）
     const REMOTE_AUTO_FETCH_STORAGE_KEY = 'git_lens_remote_auto_fetch';
-    const REMOTE_AUTO_FETCH_INTERVALS = { '30s': 30 * 1000, '10m': 10 * 60 * 1000, '1h': 60 * 60 * 1000 };
-    let remoteAutoFetchTimer = null;
-    let remoteAutoFetching = false;
+    const GLOBAL_AUTO_REFRESH_INTERVALS = {
+      '30s': 30 * 1000,
+      '1m': 60 * 1000,
+      '5m': 5 * 60 * 1000,
+      '10m': 10 * 60 * 1000,
+      '1h': 60 * 60 * 1000
+    };
 
     // 合并前的新鲜度阈值：距上次 fetch 超过该时长时提示先刷新
     const REMOTE_FETCH_STALE_MS = 10 * 60 * 1000;
@@ -1432,7 +1453,12 @@
       renderRepoDropdownList();
       updateDocumentIdentity();
       syncStateToUrl(true);
-      inspectRepo(repoPath);
+      inspectRepo(repoPath).then(() => {
+        // 切换项目即主动静默刷新一次：加载态的全量拉取之后，再静默 fetch 远端并
+        // 差异合并一遍全套数据（含远端/本地清单与 MR），保证切过来就是最新状态。
+        // 服务端批量 fetch 节流窗口对多标签页/与自动刷新 tick 去重
+        runGlobalRefresh({ silent: true, withFetch: true });
+      });
     }
 
     function switchTab(tab, pushHistory = true) {
@@ -1603,6 +1629,7 @@
         }
         isRestoringHistory = false;
         syncStateToUrl(false);
+        bootstrapSilentRefresh();
       } else {
         currentRepo = '';
         currentWorktrees = [];
@@ -1644,6 +1671,33 @@
         localStorage.setItem(SCAN_SETUP_PROMPTED_KEY, '1');
         openScanDirectoryModal(true);
       }
+    }
+
+    /**
+     * 轻量刷新仓库扫描列表：只更新下拉数据与触发器文案，供全局刷新使用。
+     * 与 loadProjects 的区别是不重置当前仓库、不重新分析、不触碰任何列表 DOM，
+     * 因此刷新过程中用户正在浏览的总览/MR/分支列表保持原位原状。
+     * 当前仓库已从扫描结果消失时保留现有视图（getCurrentRepoIdentity 有路径兜底），
+     * 交给用户自行切换，避免刷新动作把人从正在看的仓库上踢走。
+     * @returns {Promise<void>} 失败时抛错，由调用方统一汇总提示
+     */
+    async function refreshRepoList() {
+      const res = await fetch('/api/projects');
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '读取仓库列表失败');
+      allRepos = data.repos || [];
+      const sel = document.getElementById('repoSelect');
+      sel.innerHTML = '';
+      allRepos.forEach(r => {
+        const opt = document.createElement('option');
+        opt.value = r.path;
+        opt.textContent = `[${r.group}] ${r.name}`;
+        sel.appendChild(opt);
+      });
+      if (currentRepo && allRepos.some(r => r.path === currentRepo)) sel.value = currentRepo;
+      updateRepoTriggerText();
+      renderRepoDropdownList();
+      updateDocumentIdentity();
     }
 
     async function inspectRepo(repoPath) {
@@ -2747,7 +2801,347 @@
       });
     }
 
-    /* 格式化代码块 */
+    /* §Diff 结构化解析与渲染：带双行号 gutter，hunk 间未显示区域支持加号扩展 */
+
+    /**
+     * 把 unified diff 文本解析为带双行号的结构化行。
+     * 仅接受含合法 @@ 头的标准结构；untracked 伪造 diff（@@ -0,0 +1,N）同样可解析。
+     * @param {string} rawDiff - 单文件的 unified diff 文本
+     * @returns {{rows: Array<object>, hunks: Array<object>}|null} rows 为顺序行，
+     *   每行含 type（meta|hunk|add|del|ctx|eof）、text 与可选 oldLine/newLine；
+     *   无 @@ 头或结构异常（@@ 之前出现正文行）时返回 null，调用方回退纯文本渲染
+     */
+    function parseDiffChunk(rawDiff) {
+      if (!rawDiff) return null;
+      const rows = [];
+      const hunks = [];
+      let oldLine = 0;
+      let newLine = 0;
+      let sawHunk = false;
+      for (const line of rawDiff.split('\n')) {
+        if (line === '') continue; // 仅出现在文本结尾的空串（结尾换行符），不是 diff 行
+        const hunkMatch = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+        if (hunkMatch) {
+          oldLine = parseInt(hunkMatch[1], 10);
+          newLine = parseInt(hunkMatch[3], 10);
+          hunks.push({
+            oldStart: oldLine,
+            // git 在行数为 1 时省略 ",1"，缺省按 1 行处理
+            oldLines: hunkMatch[2] === undefined ? 1 : parseInt(hunkMatch[2], 10),
+            newStart: newLine,
+            newLines: hunkMatch[4] === undefined ? 1 : parseInt(hunkMatch[4], 10),
+            // @@ 原文整行（供 renderHunkHeaderRow 提取函数上下文后缀）
+            text: line
+          });
+          rows.push({ type: 'hunk', text: line });
+          sawHunk = true;
+          continue;
+        }
+        if (line.startsWith('diff --git') || line.startsWith('--- ') || line.startsWith('+++ ')
+          || line.startsWith('index ') || line.startsWith('new file mode') || line.startsWith('deleted file mode')
+          || line.startsWith('old mode') || line.startsWith('new mode') || line.startsWith('similarity index')
+          || line.startsWith('rename from') || line.startsWith('rename to') || line.startsWith('copy from')
+          || line.startsWith('copy to') || line.startsWith('Binary files')) {
+          rows.push({ type: 'meta', text: line });
+          continue;
+        }
+        if (!sawHunk) {
+          // @@ 之前出现正文行：非标准结构（如手工拼接的占位文本），放弃结构化
+          return null;
+        }
+        if (line.startsWith('+')) {
+          rows.push({ type: 'add', text: line, newLine: newLine });
+          newLine += 1;
+        } else if (line.startsWith('-')) {
+          rows.push({ type: 'del', text: line, oldLine: oldLine });
+          oldLine += 1;
+        } else if (line.startsWith('\\')) {
+          // "\ No newline at end of file" 标记：无行号，不推进游标
+          rows.push({ type: 'eof', text: line });
+        } else {
+          // 上下文行：两种前缀（空格标记或空行内容）都不推进行号以外信息
+          rows.push({ type: 'ctx', text: line, oldLine: oldLine, newLine: newLine });
+          oldLine += 1;
+          newLine += 1;
+        }
+      }
+      if (!hunks.length) return null;
+      return { rows, hunks };
+    }
+
+    /**
+     * 合并重叠/相邻的行号区间（1-based 闭区间），输出按起点升序的不相交区间。
+     * @param {Array<[number, number]>} ranges - 原始区间列表
+     * @returns {Array<[number, number]>} 合并后的区间列表
+     */
+    function mergeLineRanges(ranges) {
+      const sorted = ranges.filter(([s, e]) => e >= s && s >= 1).sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const [s, e] of sorted) {
+        const last = merged[merged.length - 1];
+        if (last && s <= last[1] + 1) last[1] = Math.max(last[1], e);
+        else merged.push([s, e]);
+      }
+      return merged;
+    }
+
+    /** 结构化行对应的染色 class，与既有 formatDiffLines 的类名保持一致以便样式与查找复用 */
+    function diffRowClass(type) {
+      if (type === 'add') return 'line-add';
+      if (type === 'del') return 'line-del';
+      if (type === 'hunk') return 'line-hunk';
+      if (type === 'meta') return 'line-file';
+      if (type === 'eof') return 'line-eof';
+      return '';
+    }
+
+    /**
+     * 渲染单条结构化 Diff 行：双行号 gutter（sticky 贴左）+ 行内容。
+     * 行内容单独包一层 .diff-line-content，查找高亮只重写内容层，不破坏行号结构。
+     */
+    function diffRowHtml(row) {
+      const noOld = row.oldLine != null ? String(row.oldLine) : '';
+      const noNew = row.newLine != null ? String(row.newLine) : '';
+      const cls = diffRowClass(row.type);
+      const escaped = escapeHtml(row.text) || '&nbsp;';
+      return `<span class="diff-line${cls ? ` ${cls}` : ''}">`
+        + `<span class="diff-line-gutter">`
+        + `<span class="diff-line-no old">${noOld}</span>`
+        + `<span class="diff-line-no new">${noNew}</span>`
+        + `</span>`
+        + `<span class="diff-line-content">${escaped}</span></span>`;
+    }
+
+    /** 从扩展缓存中定位单行内容；缓存块按请求起点任意对齐，逐块扫描即可 */
+    function lookupExpandedLine(linesCache, lineNo) {
+      for (const [start, lines] of linesCache) {
+        if (lineNo >= start && lineNo < start + lines.length) return lines[lineNo - start];
+      }
+      return null;
+    }
+
+    /**
+     * 计算从 from 行沿 dir 方向（'up' 行号递减 / 'down' 行号递增）连续处于
+     * 已扩展区间内的行数；ranges 需为升序不相交区间。
+     * @param {Array<[number, number]>} ranges - 已扩展区间
+     * @param {number} from - 起算行号（通常为 hunk 显示边界的外侧第一行）
+     * @param {'up'|'down'} dir - 连续方向
+     * @returns {number} 连续已扩展行数
+     */
+    function contiguousExpandedCount(ranges, from, dir) {
+      let count = 0;
+      let line = from;
+      const ordered = dir === 'up' ? [...ranges].reverse() : ranges;
+      for (const [s, e] of ordered) {
+        if (s <= line && line <= e) {
+          count += e - s + 1;
+          line = dir === 'up' ? s - 1 : e + 1;
+        } else if (dir === 'up' ? e < line : s > line) {
+          break;
+        }
+      }
+      return count;
+    }
+
+    /**
+     * 渲染 [from, to] 中已扩展显示的行：普通上下文样式 + 双行号。
+     * 未变更区 old 行号 = new 行号 + delta（本侧 hunk 的偏移），越界（≤0）不显示。
+     */
+    function renderExpandedRows(from, to, state, hunk) {
+      if (from > to) return '';
+      const delta = hunk ? hunk.oldStart - hunk.newStart : 0;
+      const oldExists = !!hunk && hunk.oldStart >= 1;
+      const parts = [];
+      for (const [s, e] of state.ranges) {
+        const start = Math.max(s, from);
+        const end = Math.min(e, to);
+        for (let lineNo = start; lineNo <= end; lineNo += 1) {
+          const line = lookupExpandedLine(state.linesCache, lineNo);
+          // 缓存缺失（理论上不会发生）时跳过该行，不阻断其余渲染
+          if (line == null) continue;
+          const oldLine = oldExists ? lineNo + delta : null;
+          parts.push(diffRowHtml({
+            type: 'ctx',
+            text: ` ${line}`,
+            oldLine: oldLine != null && oldLine >= 1 ? oldLine : null,
+            newLine: lineNo
+          }));
+        }
+      }
+      return parts.join('');
+    }
+
+    /* 方向扩展 icon：箭头指向扩展方向，无箭头一端的横杠表示扩展起点边界
+       （从该边界向箭头方向展开内容） */
+    const DIFF_EXPAND_ICON_UP = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V5"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>';
+    const DIFF_EXPAND_ICON_DOWN = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v10"/><path d="m7 15 5 5 5-5"/><path d="M5 4h14"/></svg>';
+
+    /**
+     * 渲染 hunk 的 @@ 头行：位于该 hunk 已显示块的最上面行位置（上方剩余
+     * 未显示区域的下边界），向上扩展按钮放在行号位置；剩余行数提示默认并入
+     * 行尾，但同一剩余段已被上一 hunk 的下方提示条承载时不再重复显示
+     * （hintVisible=false，按钮与 icon 仍可用）。范围段按实际已显示行数更新
+     * （向上/向下扩展都是未变更行，old/new 各占一行，纯新增 hunk 的 old 侧
+     * 不参与扩展计数）。
+     */
+    function renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, hintVisible, stateKey) {
+      const oldExists = hunk.oldStart >= 1;
+      const upCountOld = oldExists ? Math.min(upCount, hunk.oldStart - 1) : 0;
+      const downCountOld = oldExists ? downCount : 0;
+      const oldStart = hunk.oldStart - upCountOld;
+      const oldCount = hunk.oldLines + upCountOld + downCountOld;
+      const newStart = hunk.newStart - upCount;
+      const newCount = hunk.newLines + upCount + downCount;
+      // 保留原 @@ 行在范围段之后的函数上下文后缀
+      const suffix = hunk.text.replace(/^@@ [^@]* @@/, '');
+      // data-start 语义 = 当前显示顶部行号，点击后向上倒序扩展其上方 20 行
+      const anchor = hunk.newStart - upCount;
+      const expandBtn = upRemaining > 0
+        ? `<button type="button" class="diff-expand-btn diff-expand-inline" data-action="diff-expand"`
+          + ` data-key="${escapeHtml(stateKey)}" data-dir="up" data-start="${anchor}"`
+          + ` title="从改动区域顶部向上扩展显示 ${DIFF_EXPAND_STEP} 行"`
+          + ` aria-label="向上扩展显示 ${DIFF_EXPAND_STEP} 行">${DIFF_EXPAND_ICON_UP}</button>`
+        : '';
+      const hint = upRemaining > 0 && hintVisible
+        ? `<span class="diff-expand-hint">⋯ 未显示 ${upRemaining} 行</span>`
+        : '';
+      return `<span class="diff-line line-hunk">`
+        + `<span class="diff-line-gutter">${expandBtn}</span>`
+        + `<span class="diff-line-content">@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${escapeHtml(suffix)}${hint}</span></span>`;
+    }
+
+    /**
+     * 渲染 hunk 下方剩余未显示区域的提示条：向下扩展按钮与上方对称地放在
+     * 行号位置（icon 箭头向下、横杠在顶部表示从显示块底边向下展开），
+     * 剩余行数提示随后；扩尽后整行不再输出。
+     * @param {number} hiddenCount - 中间剩余未显示行数
+     * @param {string} stateKey - 扩展状态键（按钮回传定位）
+     * @param {number} bottomAnchor - 当前显示块最后一行行号（data-start）
+     */
+    function renderTailExpandRow(hiddenCount, stateKey, bottomAnchor) {
+      const expandBtn = `<button type="button" class="diff-expand-btn diff-expand-inline" data-action="diff-expand"`
+        + ` data-key="${escapeHtml(stateKey)}" data-dir="down" data-start="${bottomAnchor}"`
+        + ` title="向下扩展显示 ${DIFF_EXPAND_STEP} 行"`
+        + ` aria-label="向下扩展显示 ${DIFF_EXPAND_STEP} 行">${DIFF_EXPAND_ICON_DOWN}</button>`;
+      return `<span class="diff-expand-row">`
+        + `<span class="diff-line-gutter">${expandBtn}</span>`
+        + `<span class="diff-expand-area"><span class="diff-expand-hint">⋯ 未显示 ${hiddenCount} 行</span></span>`
+        + `</span>`;
+    }
+
+    /**
+     * 结构化 Diff 渲染主体：diff --git/index/---/+++ 文件头不渲染（路径已在
+     * 卡片标题展示），按 hunk 顺序输出显示块。每个块 = @@ 行（行号位放向上
+     * ＋、行尾提示上方剩余）→ 贴块顶的已扩展行 → hunk 内容 → 贴块底的已扩展
+     * 行 → 中间剩余提示条（行号位放向下 ＋）。每个代码变动块既有向上也有向下
+     * 扩展入口，剩余段扩尽后对应按钮消失。同一中间剩余段由下方提示条承载，
+     * 下一块的 @@ 行不再重复行数提示。首次渲染时异步探明目标版本总行数
+     * （meta），到达后重渲染补出尾部按钮。
+     * @param {object} parsed - parseDiffChunk 的解析结果
+     * @param {string} stateKey - 扩展状态键
+     * @param {object} contentSource - 行内容读取方式 {repoPath, filePath, revision, worktreePath}
+     * @param {object} renderArgs - renderFileBodyContent 的原始入参（重渲染用）
+     * @returns {string} body 内容 HTML
+     */
+    function renderStructuredDiff(parsed, stateKey, contentSource, renderArgs) {
+      const existing = diffExpandState.get(stateKey);
+      const state = existing || {
+        ranges: [],
+        totalLines: null,
+        unexpandable: false,
+        metaLoading: false,
+        linesCache: new Map(),
+        contentSource,
+        renderArgs,
+        stateKey
+      };
+      if (!existing) diffExpandState.set(stateKey, state);
+
+      // 删除文件的目标版本不存在（无行空间），行号 gutter 保留但不提供扩展
+      const isDeleted = parsed.hunks.every(h => h.newLines === 0);
+
+      // 按 diffChunk 顺序分组：文件头 meta 行（不渲染）+ 逐 hunk 行组
+      const hunkRowGroups = [];
+      let current = null;
+      for (const row of parsed.rows) {
+        if (row.type === 'hunk') {
+          current = [row];
+          hunkRowGroups.push(current);
+        } else if (current) {
+          current.push(row);
+        }
+      }
+
+      const total = state.totalLines;
+      const out = [];
+      // 上一显示块渲染到的最后一行新文件行号（0 = 文件头）与其下方贴边扩展行数
+      let prevBlockEnd = 0;
+      let prevDownCount = 0;
+      // 上一块下方剩余是否已由提示条承载（决定本块 @@ 行是否重复行数提示）
+      let prevHadTailHint = false;
+      for (let i = 0; i < parsed.hunks.length; i += 1) {
+        const hunk = parsed.hunks[i];
+        if (hunk.newLines <= 0) {
+          // 纯删除 hunk：不占新文件行号空间，行紧跟上一块输出（顺序与 diffChunk 一致）
+          out.push(...hunkRowGroups[i].map(diffRowHtml));
+          continue;
+        }
+        const hunkTop = hunk.newStart;
+        const hunkBottom = hunk.newStart + hunk.newLines - 1;
+        // 上方 gap（与上一块的下方 gap 是同一段）：贴本块顶的连续扩展行数，
+        // 中间剩余 = gap 总长 - 贴两端扩展（prevDownCount 为贴上一块部分）
+        const upGapLen = hunkTop - prevBlockEnd - 1;
+        const upCount = Math.min(contiguousExpandedCount(state.ranges, hunkTop - 1, 'up'), upGapLen);
+        const upRemaining = Math.max(0, upGapLen - upCount - prevDownCount);
+
+        // 下方 gap 终点：下一个占新行号的 hunk 之前；无则到文件尾（total 未探明时暂无边界）
+        let downGapEnd = null;
+        let nextTop = null;
+        for (let j = i + 1; j < parsed.hunks.length; j += 1) {
+          if (parsed.hunks[j].newLines > 0) {
+            downGapEnd = parsed.hunks[j].newStart - 1;
+            nextTop = parsed.hunks[j].newStart;
+            break;
+          }
+        }
+        const downGapEndResolved = downGapEnd ?? (total ?? hunkBottom);
+        const downGapLen = downGapEndResolved - hunkBottom;
+        // 贴下一块顶的连续扩展行数先行认领，贴本块底的扩展用余量裁剪，
+        // 两侧扩展相遇填满 gap 时不重复计数
+        const nextUpCount = nextTop != null
+          ? Math.min(contiguousExpandedCount(state.ranges, nextTop - 1, 'up'), downGapLen)
+          : 0;
+        const downCount = Math.min(
+          contiguousExpandedCount(state.ranges, hunkBottom + 1, 'down'),
+          Math.max(0, downGapLen - nextUpCount)
+        );
+        const downRemaining = Math.max(0, downGapLen - downCount - nextUpCount);
+
+        out.push(renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, !prevHadTailHint, stateKey));
+        // 贴块顶的 up 扩展行插入 @@ 行之下（@@ 行随显示块顶部上移）
+        out.push(renderExpandedRows(hunkTop - upCount, hunkTop - 1, state, hunk));
+        out.push(...hunkRowGroups[i].filter(row => row.type !== 'hunk').map(diffRowHtml));
+        // 贴块底的 down 扩展行，中间剩余由提示条承载（贴显示块最后一行之下）
+        if (downCount > 0) {
+          out.push(renderExpandedRows(hunkBottom + 1, hunkBottom + downCount, state, hunk));
+        }
+        if (downRemaining > 0) {
+          out.push(renderTailExpandRow(downRemaining, stateKey, hunkBottom + downCount));
+        }
+        prevBlockEnd = hunkBottom + downCount;
+        prevDownCount = downCount;
+        prevHadTailHint = downRemaining > 0;
+      }
+
+      // 首次渲染时异步探明总行数；失败（超大/二进制/缺失）永久放弃扩展
+      if (!isDeleted && state.totalLines == null && !state.unexpandable && !state.metaLoading) {
+        state.metaLoading = true;
+        fetchFileLinesMeta(state);
+      }
+      return `<pre class="diff-pre diff-pre-structured"><code>${out.join('')}</code></pre>`;
+    }
+
+    /* 格式化代码块（非标准 diff 的回退渲染：仅按前缀染色，无行号与扩展） */
     function formatDiffLines(rawDiff) {
       if (!rawDiff) return '<div style="padding: 16px; color: var(--text-muted);">无代码差异或二进制文件变更</div>';
       const lines = rawDiff.split('\n');
@@ -2796,9 +3190,11 @@
       if (open && query) {
         // 转义正则元字符，仅借助 Unicode 正则保留忽略大小写后的准确原文偏移。
         const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
-        document.querySelectorAll('#diffResultsContainer .file-body .diff-line:not(.line-file):not(.line-hunk)')
-          .forEach(line => {
-            const text = line.textContent;
+        // 只在行内容层（.diff-line-content）内查找：行号 gutter 不参与匹配，
+        // 高亮重写也不会破坏双行号结构
+        document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line:not(.line-file):not(.line-hunk) .diff-line-content')
+          .forEach(contentCell => {
+            const text = contentCell.textContent;
             // Diff 标头、块说明和行首的 +/-/空格标记不属于源码，避免出现伪匹配。
             if (!/^[ +\-]/.test(text)) return;
             const fragment = document.createDocumentFragment();
@@ -2815,7 +3211,7 @@
             }
             if (offset) {
               fragment.append(document.createTextNode(text.slice(offset)));
-              line.replaceChildren(fragment);
+              contentCell.replaceChildren(fragment);
             }
           });
       }
@@ -2835,8 +3231,8 @@
       diffFindState.index = (index + matches.length) % matches.length;
       const mark = matches[diffFindState.index];
       mark.classList.add('active');
-      const card = mark.closest('.file-diff-card');
-      const header = card.querySelector('.file-header');
+      const card = mark.closest('.diff-file-card');
+      const header = card.querySelector('.diff-file-header');
       setDiffFileExpanded(card, header, true);
       syncDiffFindControls();
       if (scroll) {
@@ -2877,12 +3273,28 @@
       toggle.focus({ preventScroll: true });
     }
 
-    /* 手风琴开关单个文件 Diff */
-    function toggleFileDiff(cardId) {
-      const card = document.getElementById(cardId);
-      if (card) {
-        setDiffFileExpanded(card, card.querySelector('.file-header'), !card.classList.contains('expanded'));
-      }
+    /**
+     * 重置卡片内所有文件 body 的上下文扩展：清空已扩展区间并恢复初始
+     * hunk 视图（需求：收起后此前扩展的行不再展示，加号状态重置）。
+     * totalLines 与行缓存保留，避免再次展开时重复探测。
+     * @param {HTMLElement} card - diff-file-card 卡片
+     */
+    function resetDiffFileExpand(card) {
+      card.querySelectorAll('.diff-file-body[data-state-key]').forEach((body) => {
+        const state = diffExpandState.get(body.dataset.stateKey);
+        if (!state || !state.ranges.length) return;
+        state.ranges = [];
+        rerenderDiffFileBody(body.dataset.stateKey);
+      });
+    }
+
+    /* 手风琴开关单个文件 Diff；差异视图与提交侧栏共用，靠 header 元素就近定位卡片 */
+    function toggleDiffFileCard(header) {
+      const card = header?.closest('.diff-file-card');
+      if (!card) return;
+      const willExpand = !card.classList.contains('expanded');
+      setDiffFileExpanded(card, header, willExpand);
+      if (!willExpand) resetDiffFileExpand(card);
     }
 
     /**
@@ -2904,12 +3316,13 @@
       }
     }
 
-    /* 全部展开 / 全部收起控制 */
+    /* 全部展开 / 全部收起控制；收起时同步重置各文件的上下文扩展 */
     function toggleAllDiffs(expand) {
-      const cards = document.querySelectorAll('.file-diff-card');
+      const cards = document.querySelectorAll('.diff-file-card');
       cards.forEach(card => {
         card.classList.toggle('expanded', expand);
-        card.querySelector('.file-header')?.setAttribute('aria-expanded', String(expand));
+        card.querySelector('.diff-file-header')?.setAttribute('aria-expanded', String(expand));
+        if (!expand) resetDiffFileExpand(card);
       });
     }
 
@@ -2962,8 +3375,166 @@
       return keyed.map(item => item.file);
     }
 
+    /**
+     * 渲染统一的 Diff 文件卡片骨架，差异视图与提交侧栏共用同一结构与 class。
+     * 卡片只负责 header（箭头 + 状态徽标 + 路径 + 统计）与可折叠 body 容器；
+     * body 内容由调用方按场景传入（图片对比 / 二进制占位 / 文本 Diff）。
+     * @param {object} file - 差异文件对象（filePath/added/deleted/isBinary/isImage/diffChunk/status）
+     * @param {object} ctx - 渲染上下文
+     * @param {string} [ctx.cardId] - 卡片 DOM id（差异视图用于定位，可省略）
+     * @param {string} ctx.bodyHtml - 已渲染好的 body 内容 HTML
+     * @returns {string} 卡片 HTML
+     */
+    function renderDiffFileCard(file, ctx) {
+      // 增删行数不能判定文件是否新增或删除，统一走 getDiffFileStatus 读取 Diff 文件头
+      const status = getDiffFileStatus(file);
+      const statusClass = status === 'untracked' ? 'added' : status;
+      const statusTag = `<span class="file-status-badge status-${statusClass}">${status.toUpperCase()}</span>`;
+
+      let statTag = '';
+      if (file.isImage || isImageFilePath(file.filePath)) {
+        statTag = '<span class="binary-file-tag">图片文件</span>';
+      } else if (file.isBinary) {
+        statTag = '<span class="binary-file-tag">二进制文件</span>';
+      } else {
+        // 服务端数值字段统一收敛为数字后再进 HTML 插值，保证异常响应也不会注入标记
+        statTag = `<span><span class="add-count">+${Number(file.added) || 0}</span> <span class="del-count">-${Number(file.deleted) || 0}</span></span>`;
+      }
+
+      const filePath = escapeHtml(file.filePath || '');
+      const idAttr = ctx.cardId ? ` id="${escapeHtml(ctx.cardId)}"` : '';
+      // data-state-key 供上下文扩展预览就地定位并重渲染 body
+      const stateKeyAttr = ctx.stateKey ? ` data-state-key="${escapeHtml(ctx.stateKey)}"` : '';
+      return `
+        <div${idAttr} class="diff-file-card">
+          <div class="diff-file-header" data-action="toggle-diff-file" role="button" tabindex="0" aria-expanded="false">
+            <div class="diff-file-title">
+              <span class="diff-file-arrow">▶</span>
+              ${statusTag}
+              <span class="diff-file-path" title="${filePath}">${filePath}</span>
+            </div>
+            <div style="display: flex; gap: 12px; align-items: center; font-size: 12px;">
+              ${statTag}
+            </div>
+          </div>
+          <div class="diff-file-body"${stateKeyAttr}>
+            ${ctx.bodyHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    /** 请求 /api/file-lines；失败抛出带中文信息的错误（服务端错误信息直接透传） */
+    async function fetchFileLines(contentSource, start, count) {
+      const params = new URLSearchParams({
+        repoPath: contentSource.repoPath || '',
+        filePath: contentSource.filePath,
+        revision: contentSource.revision || 'HEAD',
+        start: String(start),
+        count: String(count)
+      });
+      if (contentSource.worktreePath) params.set('worktreePath', contentSource.worktreePath);
+      const resp = await fetch(`/api/file-lines?${params}`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    /**
+     * 探明目标版本总行数（meta 请求），成功后重渲染 body 补出尾部扩展按钮；
+     * 超大/二进制/文件缺失时标记不可扩展，渲染层不再出加号。
+     */
+    async function fetchFileLinesMeta(state) {
+      try {
+        const data = await fetchFileLines(state.contentSource, 1, 1);
+        state.totalLines = data.totalLines;
+        if (data.lines.length) state.linesCache.set(data.start, data.lines);
+      } catch {
+        state.unexpandable = true;
+      } finally {
+        state.metaLoading = false;
+        rerenderDiffFileBody(state.stateKey);
+      }
+    }
+
+    /**
+     * 处理加号按钮点击：按方向计算本次扩展的 20 行区间，拉取内容写入
+     * 扩展状态后重渲染该文件 body。
+     * anchor 语义 = 当前已显示的边界行号：up 为改动区域显示顶部（从它向上
+     * 倒序扩展 20 行，贴近改动区域），down 为显示底部（向下顺序扩展 20 行）。
+     * 扩展后重渲染自然更新按钮位置与 @@ 行范围，区间扩尽后按钮消失。
+     * @param {HTMLElement} btn - data-action="diff-expand" 的加号按钮
+     */
+    async function expandDiffContext(btn) {
+      const stateKey = btn.dataset.key;
+      const state = diffExpandState.get(stateKey);
+      if (!state) return;
+      const dir = btn.dataset.dir === 'up' ? 'up' : 'down';
+      const anchor = parseInt(btn.dataset.start, 10);
+      if (!Number.isFinite(anchor)) return;
+      let start;
+      let count;
+      if (dir === 'down') {
+        start = anchor + 1;
+        count = state.totalLines != null
+          ? Math.min(DIFF_EXPAND_STEP, state.totalLines - anchor)
+          : DIFF_EXPAND_STEP;
+      } else {
+        start = Math.max(1, anchor - DIFF_EXPAND_STEP);
+        count = anchor - start;
+      }
+      if (count <= 0) return;
+      btn.disabled = true;
+      try {
+        const data = await fetchFileLines(state.contentSource, start, Math.min(count, DIFF_EXPAND_MAX_COUNT));
+        state.totalLines = data.totalLines;
+        if (data.lines.length) {
+          state.linesCache.set(data.start, data.lines);
+          state.ranges = mergeLineRanges([...state.ranges, [data.start, data.start + data.lines.length - 1]]);
+        }
+        rerenderDiffFileBody(stateKey);
+      } catch {
+        // 读取失败（文件被改写、版本消失等）：恢复按钮，保留既有扩展状态
+        btn.disabled = false;
+      }
+    }
+
+    /** 按扩展状态就地重渲染单个文件 body（重渲染后重绑 body 级动作） */
+    function rerenderDiffFileBody(stateKey) {
+      const body = document.querySelector(`.diff-file-body[data-state-key="${CSS.escape(stateKey)}"]`);
+      const state = diffExpandState.get(stateKey);
+      if (!body || !state || !state.renderArgs) return;
+      const { file, sourceRef, targetRef, repoPath, worktreePath } = state.renderArgs;
+      body.innerHTML = renderFileBodyContent(file, sourceRef, targetRef, repoPath, worktreePath, stateKey);
+      bindDiffFileBodyActions(body);
+    }
+
+    /**
+     * 为（重）渲染后的文件 body 绑定扩展按钮与图片占位（bindDiffViewActions
+     * 的 body 级子集）；局部重渲染会重建这些元素，必须就地重绑。
+     * @param {HTMLElement} scope - 文件 body 或更大的容器
+     */
+    function bindDiffFileBodyActions(scope) {
+      bindActions(scope, {
+        'diff-expand': (el) => expandDiffContext(el)
+      });
+      scope.querySelectorAll('.image-diff-preview-img').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+          if (img.nextElementSibling) img.nextElementSibling.style.display = 'block';
+        });
+      });
+    }
+
+    /** 清空指定场景（'diffview' | 'commit'）的扩展状态：diff 数据更新后旧上下文作废 */
+    function clearDiffExpandState(scene) {
+      for (const key of diffExpandState.keys()) {
+        if (key.startsWith(`${scene}::`)) diffExpandState.delete(key);
+      }
+    }
+
     /* 渲染单个文件的差异卡片内容：若是图片则渲染左右对比，否则渲染代码 diff */
-    function renderFileBodyContent(file, sourceRef, targetRef, repoPath, worktreePath) {
+    function renderFileBodyContent(file, sourceRef, targetRef, repoPath, worktreePath, stateKey) {
       const isImg = file.isImage || isImageFilePath(file.filePath);
       if (isImg) {
         // 工作区模式即使有两侧提交 SHA，也必须读取磁盘，才能展示未提交及新增图片。
@@ -2973,6 +3544,19 @@
           ? `${rawFileUrl}&revision=WORKTREE&worktreePath=${encodeURIComponent(worktreePath)}`
           : `${rawFileUrl}&revision=${encodeURIComponent(targetRef)}`;
 
+        // 新增/删除文件的缺失一侧不发必然 404 的图片请求，直接渲染占位
+        const fileStatus = getDiffFileStatus(file);
+        const hasBase = fileStatus !== 'added' && fileStatus !== 'untracked';
+        const hasTarget = fileStatus !== 'deleted';
+        const baseImgHtml = hasBase
+          ? `<img class="image-diff-preview-img" src="${baseImgUrl}" alt="原图 (若新增则无)">
+             <span class="image-diff-empty" style="display: none;">（旧版本中无此图片 / 已新增）</span>`
+          : '<span class="image-diff-empty">（旧版本中无此图片 / 已新增）</span>';
+        const targetImgHtml = hasTarget
+          ? `<img class="image-diff-preview-img" src="${targetImgUrl}" alt="新图 (若删除则无)">
+             <span class="image-diff-empty" style="display: none;">（当前版本中无此图片 / 已删除）</span>`
+          : '<span class="image-diff-empty">（当前版本中无此图片 / 已删除）</span>';
+
         return `
           <div class="image-diff-container">
             <div class="image-diff-box">
@@ -2980,8 +3564,7 @@
                 <span>◀ 基准旧图 (Base / HEAD)</span>
               </div>
               <div class="image-diff-preview-wrapper">
-                <img class="image-diff-preview-img" src="${baseImgUrl}" alt="原图 (若新增则无)">
-                <span class="image-diff-empty" style="display: none;">（旧版本中无此图片 / 已新增）</span>
+                ${baseImgHtml}
               </div>
             </div>
 
@@ -2990,14 +3573,25 @@
                 <span>▶ 对比新图 (Target / 当前)</span>
               </div>
               <div class="image-diff-preview-wrapper">
-                <img class="image-diff-preview-img" src="${targetImgUrl}" alt="新图 (若删除则无)">
-                <span class="image-diff-empty" style="display: none;">（当前版本中无此图片 / 已删除）</span>
+                ${targetImgHtml}
               </div>
             </div>
           </div>
         `;
       }
 
+      // 结构化渲染：带双行号 gutter 与上下文扩展按钮；行内容版本与图片新图一致
+      // （工作区模式读盘，否则读目标 revision）。无 stateKey 或解析失败时回退纯文本染色。
+      const parsed = stateKey ? parseDiffChunk(file.diffChunk) : null;
+      if (parsed) {
+        const contentSource = {
+          repoPath: repoPath || worktreePath,
+          filePath: file.filePath,
+          revision: worktreePath ? 'WORKTREE' : targetRef,
+          worktreePath: worktreePath || null
+        };
+        return renderStructuredDiff(parsed, stateKey, contentSource, { file, sourceRef, targetRef, repoPath, worktreePath });
+      }
       const formattedCode = formatDiffLines(file.diffChunk);
       return `<pre class="diff-pre"><code>${formattedCode}</code></pre>`;
     }
@@ -3030,10 +3624,139 @@
       await openCommitsDrawer(worktreePath, false, true, ref, base);
     }
 
+    /* ================= Diff 页比对内容变化提示（预取 + 点击应用） =================
+       静默刷新不直接重拉 Diff 页内容（会丢展开态/查找态/滚动位置），改为后台预取
+       一次当前比对：仅未提交/全量两种模式受工作区变化影响（仅已提交模式忽略），
+       摘要指纹与正在展示的结果不一致时浮出提示条，用户点击后直接渲染预取结果
+       （免二次计算）。无变化则全程无感 */
+
+    // 预取状态：参数与当前视图一致的新比对结果；提示条是否已浮出
+    let diffPrefetchSeq = 0;
+    let diffPrefetch = null;
+    let diffStaleNotified = false;
+
+    /** 轻量字符串哈希（djb2），用于把 patch 全文折进变化指纹 */
+    function hashDiffString(str) {
+      let hash = 5381;
+      for (let i = 0; i < str.length; i++) hash = ((hash << 5) + hash + str.charCodeAt(i)) >>> 0;
+      return hash.toString(36);
+    }
+
+    /**
+     * 计算比对结果的变化指纹：同步徽标、模式计数、逐文件路径/状态/增删行数
+     * 与 patch 全文哈希。同文件数不同内容（等行数改动）也能识别。
+     */
+    function diffFingerprint(diff) {
+      const files = diff.files || [];
+      const summary = files.map(f => `${f.filePath}:${f.status || ''}:${f.added || 0}:${f.deleted || 0}`).join('|');
+      const patches = files.map(f => hashDiffString(f.patch || '')).join(',');
+      return `${Number(diff.ahead) || 0}/${Number(diff.behind) || 0}/${JSON.stringify(diff.counts || {})}|${summary}|${patches}`;
+    }
+
+    /**
+     * 静默刷新期间预取当前 Diff 比对（仅在 Diff 页且模式为未提交/全量时执行），
+     * 与正在展示的结果比对指纹，有变化则浮出提示条并暂存结果供点击直接应用。
+     * 失败全程静默：提示条是增强能力，不可用时不影响刷新主链路。
+     */
+    async function maybePrefetchDiffUpdate() {
+      if (activeTab !== 'diff' || !currentDiffComparison || !currentRepo) return;
+      if (currentDiffMode !== 'uncommitted' && currentDiffMode !== 'all') return;
+      const base = currentDiffBase;
+      const target = currentDiffTarget;
+      const mode = currentDiffMode;
+      const seq = ++diffPrefetchSeq;
+      const baseRef = splitRefIdentity(base);
+      const targetRef = splitRefIdentity(target);
+      const params = new URLSearchParams({
+        path: currentRepo,
+        sourceType: baseRef.kind,
+        source: baseRef.value,
+        targetType: targetRef.kind,
+        target: targetRef.value,
+        mode
+      });
+      try {
+        const res = await fetch(`/api/diff-refs?${params}`, {
+          // 兜底超时：防止连接半开时预取永不 settle 卡住整轮静默刷新
+          signal: AbortSignal.timeout(60 * 1000)
+        });
+        const data = await res.json();
+        // 视图已切换（重新比对/换模式/换仓库）时丢弃过期预取
+        if (seq !== diffPrefetchSeq) return;
+        if (!data.ok) {
+          console.warn('差异预取失败:', String(data.error || `HTTP ${res.status}`));
+          return;
+        }
+        const diff = data.diff;
+        if (diffFingerprint(diff) === diffFingerprint(currentDiffComparison)) return;
+        diffPrefetch = { base, target, mode, diff };
+        showDiffStaleBanner(mode);
+      } catch (err) {
+        console.warn('差异预取失败:', err && err.message);
+      }
+    }
+
+    /**
+     * 在 Diff 结果区顶部浮出变化提示条；已浮出则只更新文案不重复插入。
+     * @param {string} mode - 当前比对模式（决定提示文案）
+     */
+    function showDiffStaleBanner(mode) {
+      const container = document.getElementById('diffResultsContainer');
+      if (!container) return;
+      const message = mode === 'all'
+        ? '比对内容已有变化（含已提交与未提交）'
+        : '未提交内容已有变化';
+      let banner = document.getElementById('diffStaleBanner');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'diffStaleBanner';
+        banner.className = 'diff-stale-banner';
+        banner.innerHTML = `
+          <span class="diff-stale-banner-text"></span>
+          <button type="button" class="btn-outline" data-action="diff-apply-stale" title="应用已预取的最新比对结果">刷新差异</button>
+        `;
+        bindActions(banner, { 'diff-apply-stale': () => applyPrefetchedDiff() });
+        container.insertBefore(banner, container.firstChild);
+      }
+      banner.querySelector('.diff-stale-banner-text').textContent = message;
+      diffStaleNotified = true;
+    }
+
+    /** 清除差异变化提示条与预取结果（全量渲染 / 视图切换后调用） */
+    function clearDiffStaleState() {
+      diffPrefetchSeq++; // 作废在途预取
+      diffPrefetch = null;
+      diffStaleNotified = false;
+      document.getElementById('diffStaleBanner')?.remove();
+    }
+
+    /**
+     * 点击提示条：直接渲染预取的最新比对（免二次计算）。
+     * 预取参数与当前视图不一致（用户中途改了选择器）时丢弃并只清提示条。
+     */
+    function applyPrefetchedDiff() {
+      const prefetched = diffPrefetch;
+      if (!prefetched) {
+        clearDiffStaleState();
+        return;
+      }
+      if (prefetched.base !== currentDiffBase || prefetched.target !== currentDiffTarget || prefetched.mode !== currentDiffMode) {
+        clearDiffStaleState();
+        return;
+      }
+      currentDiffComparison = prefetched.diff;
+      if (prefetched.diff.effectiveMode) currentDiffMode = prefetched.diff.effectiveMode;
+      renderDiffView(prefetched.diff);
+    }
+
     /* 渲染两个 Worktree 或分支之间的 Diff 视图 */
     function renderDiffView(diff, preserveShell = false) {
       const container = document.getElementById('diffResultsContainer');
       const restoreFindFocus = document.activeElement?.id === 'diffFindInput';
+      // 新 Diff 数据意味着旧的扩展上下文全部作废
+      clearDiffExpandState('diffview');
+      // 全量渲染意味着比对内容已是最新的（拉取或点击应用预取），变化提示条作废
+      clearDiffStaleState();
       const files = diff.files || [];
       // 服务端数值字段统一收敛为数字后再进 HTML 插值，保证异常响应也不会注入标记
       const ahead = Number(diff.ahead) || 0;
@@ -3168,47 +3891,19 @@
 
       const sortedDiffFiles = sortDiffFiles(files);
 
+      // 扩展预览状态键按目标内容来源隔离：工作区读盘 vs 目标 revision
+      const targetContentBase = imageWorktreePath ? `WORKTREE:${imageWorktreePath}` : targetRef;
       const fileCardsHtml = sortedDiffFiles.map((f, idx) => {
-        const cardId = `diff-card-${idx}`;
+        const stateKey = `diffview::${targetContentBase}::${f.filePath}`;
         const bodyContent = renderFileBodyContent(
           f,
           sourceRef,
           targetRef,
           currentRepo,
-          imageWorktreePath
+          imageWorktreePath,
+          stateKey
         );
-        const isImg = f.isImage || isImageFilePath(f.filePath);
-
-        const status = getDiffFileStatus(f);
-        const statusClass = status === 'untracked' ? 'added' : status;
-        const statusTag = `<span class="file-status-badge status-${statusClass}">${status.toUpperCase()}</span>`;
-
-        let statTag = '';
-        if (isImg) {
-          statTag = '<span class="binary-file-tag">图片文件</span>';
-        } else if (f.isBinary) {
-          statTag = '<span class="binary-file-tag">二进制文件</span>';
-        } else {
-          statTag = `<span><span class="add-count">+${f.added}</span> <span class="del-count">-${f.deleted}</span></span>`;
-        }
-
-        return `
-          <div id="${cardId}" class="file-diff-card">
-            <div class="file-header" data-action="toggle-file-diff" role="button" tabindex="0" aria-expanded="false">
-              <div class="file-title-left">
-                <span class="file-arrow">▶</span>
-                ${statusTag}
-                <span class="file-path" title="${escapeHtml(f.filePath)}">${escapeHtml(f.filePath)}</span>
-              </div>
-              <div style="display: flex; gap: 12px; align-items: center; font-size: 12px;">
-                ${statTag}
-              </div>
-            </div>
-            <div class="file-body">
-              ${bodyContent}
-            </div>
-          </div>
-        `;
+        return renderDiffFileCard(f, { cardId: `diff-card-${idx}`, bodyHtml: bodyContent, stateKey });
       }).join('');
 
       const statBarHtml = `
@@ -3297,7 +3992,7 @@
         'diff-mode': (el) => selectDiffMode(el.dataset.mode),
         'open-diff-commits': () => openDiffCommitsDrawer(),
         'stash-act': (el) => stashActionWithConfirm(el.dataset.stashAction, '', el),
-        'toggle-file-diff': (el) => toggleFileDiff(el.closest('.file-diff-card').id),
+        'toggle-diff-file': (el) => toggleDiffFileCard(el),
         'toggle-all-diffs': (el) => toggleAllDiffs(el.dataset.expand === '1'),
         'diff-find-open': () => openDiffFind(),
         'diff-find-prev': () => selectDiffFindMatch(diffFindState.index - 1),
@@ -3308,21 +4003,16 @@
         diffFindState.query = event.target.value;
         updateDiffFind();
       });
-      container.querySelectorAll('[data-action="toggle-file-diff"]').forEach((header) => {
+      container.querySelectorAll('[data-action="toggle-diff-file"]').forEach((header) => {
         header.addEventListener('keydown', (event) => {
           if (event.key !== 'Enter' && event.key !== ' ') return;
           event.preventDefault();
-          toggleFileDiff(header.closest('.file-diff-card').id);
+          toggleDiffFileCard(header);
         });
       });
-      // 图片加载失败时隐藏预览并显示占位说明（原内联 onerror 的等价迁移；
-      // 绑定在同一同步任务内完成，早于任何 error 事件派发，无遗漏窗口）
-      container.querySelectorAll('.image-diff-preview-img').forEach((img) => {
-        img.addEventListener('error', () => {
-          img.style.display = 'none';
-          if (img.nextElementSibling) img.nextElementSibling.style.display = 'block';
-        });
-      });
+      // 图片占位与上下文扩展按钮属 body 级动作，统一走共享绑定；
+      // 绑定在同一同步任务内完成，早于任何 error 事件派发，无遗漏窗口
+      bindDiffFileBodyActions(container);
     }
 
     /**
@@ -4389,7 +5079,8 @@
 
     /**
      * 渲染逐文件 Diff 小卡片：文件路径 + 行数统计 + 染色后的文本 Diff。
-     * 二进制/图片/空 diff 分别给中文占位文案，动态文本全部经过 escapeHtml。
+     * 卡片骨架与 body 渲染均与差异视图共用（renderDiffFileCard/renderFileBodyContent），
+     * 图片变更同样得到左右对比预览；空 diff 与二进制占位由共享 body 分发器统一处理。
      */
     function renderCommitDiffSection(section, data) {
       const files = Array.isArray(data.files) ? data.files : [];
@@ -4397,34 +5088,22 @@
         section.innerHTML = '<div class="commit-diff-empty">无文本差异</div>';
         return;
       }
+      // 图片/文本的版本读取与差异视图同源：基准取第一父（与 getCommitDiff 的
+      // diff 区间语义一致，根提交无父时自然 404 走“旧版本中无此图片”占位），
+      // 目标取提交自身；git show 在 worktree 内执行，与仓库对象库同源
+      const commitRepoPath = data.worktreePath || commitsDrawerState.worktreePath;
+      const sourceRev = `${data.sha}^1`;
+      const targetRev = data.sha;
       const filesHtml = files.map(f => {
-        const filePath = escapeHtml(f.filePath || '');
-        // 统计字段一律 Number 收敛后再插值，防止异常响应注入标记
-        const added = Number(f.added) || 0;
-        const deleted = Number(f.deleted) || 0;
-        let bodyHtml;
-        if (f.isBinary) {
-          bodyHtml = '<div class="commit-diff-empty">二进制文件变更，不展示文本 Diff</div>';
-        } else if (f.isImage) {
-          bodyHtml = '<div class="commit-diff-empty">图片文件变更，不展示文本 Diff</div>';
-        } else if (!f.diffChunk) {
-          bodyHtml = '<div class="commit-diff-empty">无文本差异</div>';
-        } else {
-          bodyHtml = `<pre class="diff-pre"><code>${formatDiffLines(f.diffChunk)}</code></pre>`;
-        }
-        return `
-          <div class="commit-diff-file-card">
-            <div class="commit-diff-file-header" data-action="toggle-commit-diff-file" role="button" tabindex="0" aria-expanded="false">
-              <span class="commit-diff-file-arrow" aria-hidden="true">▸</span>
-              <span class="commit-diff-file-path" title="${filePath}">${filePath}</span>
-              <span class="commit-detail-file-stats"><span class="add-count">+${added}</span> / <span class="del-count">-${deleted}</span></span>
-            </div>
-            <div class="commit-diff-file-body">${bodyHtml}</div>
-          </div>`;
+        const stateKey = `commit::${data.sha}::${f.filePath}`;
+        const bodyHtml = renderFileBodyContent(f, sourceRev, targetRev, commitRepoPath, null, stateKey);
+        return renderDiffFileCard(f, { bodyHtml, stateKey });
       }).join('');
       section.innerHTML = filesHtml;
-      section.querySelectorAll('[data-action="toggle-commit-diff-file"]').forEach((header) => {
-        const toggle = () => toggleCommitDiffFile(header);
+      // 图片占位与上下文扩展按钮为 body 级动作，需在每次渲染后绑定
+      bindDiffFileBodyActions(section);
+      section.querySelectorAll('[data-action="toggle-diff-file"]').forEach((header) => {
+        const toggle = () => toggleDiffFileCard(header);
         header.addEventListener('click', (event) => {
           event.stopPropagation();
           toggle();
@@ -4436,15 +5115,6 @@
           toggle();
         });
       });
-    }
-
-    /**
-     * 切换单个文件的代码 Diff；文件卡片首次出现时保持收起，只展示路径和增删统计。
-     */
-    function toggleCommitDiffFile(header) {
-      const card = header?.closest('.commit-diff-file-card');
-      if (!card) return;
-      setDiffFileExpanded(card, header, !card.classList.contains('expanded'));
     }
 
     /**
@@ -4635,14 +5305,19 @@
       refreshMergeRequests();
     }
 
-    /* 拉取 MR 列表（按当前筛选）并重渲染列表与计数徽章；带请求序列防竞态 */
-    async function refreshMergeRequests() {
+    /* 拉取 MR 列表（按当前筛选）并重渲染列表与计数徽章；带请求序列防竞态。
+       silent 模式（全局刷新用）：渲染前后保留滚动位置，失败不写错误态、
+       抛错交由全局刷新统一汇总，用户正在浏览的列表保持原位 */
+    async function refreshMergeRequests(options = {}) {
+      const { silent = false } = options;
       if (!currentRepo) {
         mergeRequestsCache = [];
         renderMrList();
         return;
       }
       const seq = ++mrListReqSeq;
+      const container = document.getElementById('mrList');
+      const prevScrollTop = silent && container ? container.scrollTop : 0;
       try {
         const params = new URLSearchParams({ repoPath: currentRepo });
         if (mrStatusFilter !== 'all') params.set('status', mrStatusFilter);
@@ -4652,8 +5327,10 @@
         if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`);
         mergeRequestsCache = data.mergeRequests || [];
         renderMrList();
+        if (silent && container) container.scrollTop = prevScrollTop;
       } catch (err) {
         if (seq !== mrListReqSeq) return;
+        if (silent) throw err;
         document.getElementById('mrList').innerHTML =
           `<div class="loading" style="color: var(--danger);">MR 列表加载失败：${escapeHtml(toDisplayErrorMessage(err, '无法连接本地服务'))}</div>`;
       }
@@ -5256,8 +5933,11 @@
       refreshMergeState();
     }
 
-    /* 拉取远端分支清单并渲染（请求序列防竞态：仅最后一次响应上屏） */
-    async function refreshRemoteBranches() {
+    /* 拉取远端分支清单并渲染（请求序列防竞态：仅最后一次响应上屏）。
+       silent 模式（全局刷新用）：不加 is-loading 降透明度标记、渲染前后保留滚动
+       位置、失败不写错误态而是抛错交由全局刷新统一汇总，列表保持原位原状 */
+    async function refreshRemoteBranches(options = {}) {
+      const { silent = false } = options;
       const container = document.getElementById('remoteBranchList');
       if (!currentRepo) {
         container.innerHTML = '<div class="loading">请先选择仓库</div>';
@@ -5265,7 +5945,8 @@
         return;
       }
       const seq = ++remoteState.branchesReqSeq;
-      container.classList.add('is-loading');
+      if (!silent) container.classList.add('is-loading');
+      const prevScrollTop = silent ? container.scrollTop : 0;
       try {
         const res = await fetch(`/api/remote-branches?path=${encodeURIComponent(currentRepo)}`);
         const data = await res.json();
@@ -5274,17 +5955,20 @@
         remoteState.branches = data.branches || [];
         remoteState.lastFetchAt = data.lastFetchAt || null;
         renderRemoteBranchList();
+        if (silent) container.scrollTop = prevScrollTop;
       } catch (err) {
         if (seq !== remoteState.branchesReqSeq) return;
+        if (silent) throw err;
         container.innerHTML = `<div class="loading" style="color: var(--danger);">远端分支加载失败：${escapeHtml(toDisplayErrorMessage(err, '无法连接本地服务'))}</div>`;
       } finally {
         // 已被更新的请求接管时不摘除标记，由接管方管理
-        if (seq === remoteState.branchesReqSeq) container.classList.remove('is-loading');
+        if (seq === remoteState.branchesReqSeq && !silent) container.classList.remove('is-loading');
       }
     }
 
-    /* 拉取本地分支清单并渲染（请求序列防竞态：仅最后一次响应上屏） */
-    async function refreshLocalBranches() {
+    /* 拉取本地分支清单并渲染（请求序列防竞态：仅最后一次响应上屏）。silent 语义同 refreshRemoteBranches */
+    async function refreshLocalBranches(options = {}) {
+      const { silent = false } = options;
       const container = document.getElementById('localBranchList');
       if (!currentRepo) {
         container.innerHTML = '<div class="loading">请先选择仓库</div>';
@@ -5292,7 +5976,8 @@
         return;
       }
       const seq = ++remoteState.localBranchesReqSeq;
-      container.classList.add('is-loading');
+      if (!silent) container.classList.add('is-loading');
+      const prevScrollTop = silent ? container.scrollTop : 0;
       try {
         const res = await fetch(`/api/local-branches?path=${encodeURIComponent(currentRepo)}`);
         const data = await res.json();
@@ -5300,11 +5985,13 @@
         if (!data.ok) throw new Error(data.error || '读取本地分支失败');
         remoteState.localBranches = data.branches || [];
         renderLocalBranchList();
+        if (silent) container.scrollTop = prevScrollTop;
       } catch (err) {
         if (seq !== remoteState.localBranchesReqSeq) return;
+        if (silent) throw err;
         container.innerHTML = `<div class="loading" style="color: var(--danger);">本地分支加载失败：${escapeHtml(toDisplayErrorMessage(err, '无法连接本地服务'))}</div>`;
       } finally {
-        if (seq === remoteState.localBranchesReqSeq) container.classList.remove('is-loading');
+        if (seq === remoteState.localBranchesReqSeq && !silent) container.classList.remove('is-loading');
       }
     }
 
@@ -5986,52 +6673,264 @@
       }
     }
 
-    /* 自动刷新远端：按所选频率链式排队；远端 Tab 激活且选中仓库时静默 fetch 并重拉清单。
-       Tab 未激活时跳过本 tick（不 fetch 但保持队列），保证切回 Tab 后的下一个周期恢复工作 */
-    function scheduleRemoteAutoFetch() {
-      if (remoteAutoFetchTimer) {
-        clearTimeout(remoteAutoFetchTimer);
-        remoteAutoFetchTimer = null;
+    /* ================= 全局刷新（手动静默全局刷新 + 全局自动刷新） ================= */
+
+    // 全局刷新互斥锁：手动与自动共用同一执行体，避免并发拉取时差异合并互相覆盖；
+    // lastGlobalRefreshAt 记录最近一次成功同步时间，供「上次同步」展示使用
+    let globalRefreshing = false;
+    let globalAutoRefreshTimer = null;
+    let lastGlobalRefreshAt = 0;
+
+    /**
+     * 顶部胶囊提示的显隐控制。pointer-events:none 不拦截任何点击，
+     * 仅作为手动「全量刷新」执行期间的轻量全局 loading 反馈。
+     * @param {boolean} visible - 是否可见
+     */
+    function setGlobalRefreshBar(visible) {
+      const bar = document.getElementById('globalRefreshBar');
+      if (bar) bar.dataset.visible = visible ? '1' : '0';
+    }
+
+    /**
+     * 静默刷新开始时把「上次同步」位置置为进行中：批量远端同步可能耗时较长，
+     * 用户能看到刷新在跑，而不是误以为停在旧时间戳的自动刷新失灵了。
+     */
+    function markGlobalRefreshStarted() {
+      const meta = document.getElementById('autoRefreshMeta');
+      if (meta) meta.textContent = '同步中…';
+    }
+
+    /**
+     * 记录最近一次成功同步时间并更新「上次同步」灰字展示；
+     * 自动刷新对用户无感知，该时间戳是用户确认自动刷新在工作的唯一线索。
+     */
+    function markGlobalRefreshDone() {
+      lastGlobalRefreshAt = Date.now();
+      const meta = document.getElementById('autoRefreshMeta');
+      if (!meta) return;
+      const t = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      meta.textContent = `上次同步 ${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`;
+    }
+
+    // 应用启动后的首次静默刷新只执行一次（loadProjects 成功、currentRepo 确定
+    // 后触发）：让所有已打开标签页——包括尚未被切换到的后台标签页——不等第一个
+    // 自动刷新周期就各自静默刷新一遍基线数据并批量同步远端
+    let bootstrappedRefreshDone = false;
+
+    /**
+     * 启动首次静默刷新入口：仅页面首次加载成功后触发一次，后续 loadProjects
+     * 调用（服务恢复、扫描目录保存等）不再重复。
+     */
+    function bootstrapSilentRefresh() {
+      if (bootstrappedRefreshDone || !currentRepo) return;
+      bootstrappedRefreshDone = true;
+      runGlobalRefresh({ silent: true, withFetch: true });
+    }
+
+    /**
+     * 静默同步「已打开标签页对应仓库」的远端（自动刷新与启动首次刷新使用）。
+     * 桌面模式：取标签页仓库列表经 /api/fetch-remotes-batch 批量 fetch——
+     * 可见标签页的 tick 会替后台标签页把远端拉新（后台标签被节流不跑 tick）；
+     * 浏览器模式无标签页概念，退化为仅刷新当前仓库。
+     * 服务端节流窗口取 max(自动刷新档位间隔, 30s)：下限保证多页面同时触发
+     * （启动恢复、各自切项目）时同一仓库只 fetch 一次，不会因并发触发 git 锁冲突。
+     * git 层失败（网络/凭据/无远端）不提示，结果由紧随其后的清单拉取体现。
+     */
+    async function fetchOpenTabsRemotesSilently() {
+      const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
+      const minIntervalMs = Math.max(GLOBAL_AUTO_REFRESH_INTERVALS[mode] || 0, 30 * 1000);
+      try {
+        let endpoint = '/api/fetch-remotes';
+        const body = { repoPath: currentRepo };
+        const tabRepos = isDesktop && typeof window.gitLens?.getOpenTabRepos === 'function'
+          ? await window.gitLens.getOpenTabRepos()
+          : null;
+        if (Array.isArray(tabRepos)) {
+          endpoint = '/api/fetch-remotes-batch';
+          // 自己也在标签集合里（当前标签必然已打开）；防御 API 返回缺自己时补上，
+          // 保证「当前仓库先 fetch 再拉清单」的时序成立
+          body.repos = tabRepos.includes(currentRepo) ? tabRepos : [...tabRepos, currentRepo];
+          body.minIntervalMs = minIntervalMs;
+        }
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          // 兜底超时：服务端批量 fetch 受单仓库 120s 超时约束但仓库多时累计可更久，
+          // 连接半开时 fetch 可能永不 settle，会把刷新轮与互斥锁一起挂死
+          signal: AbortSignal.timeout(180 * 1000)
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          console.warn('自动刷新远端失败:', String(data.output || data.error || '未知原因').split('\n').pop());
+          return;
+        }
+        if (data.skipped) {
+          // 其他标签页刚在同一节流窗口内刷过：跳过不重复 fetch，远端引用同样新鲜
+          return;
+        }
+        if (data.failedCount > 0) {
+          console.warn(`自动刷新远端：${data.okCount}/${data.total} 个仓库成功，${data.failedCount} 个失败（多为无远端或网络不可达）`);
+        }
+      } catch (err) {
+        console.warn('自动刷新远端网络失败:', err && err.message);
+      }
+    }
+
+    /**
+     * 全局刷新当前仓库的全部可刷新内容：仓库扫描列表、Worktree/分支总览（差异快照
+     * 合并，只替换变化的条目）、MR 列表、远端/本地分支清单、合并状态与打开中的
+     * MR 详情抽屉。总览列表全程不重建、各清单保留滚动位置，用户停留的阅读位置不动。
+     * 手动触发展示顶部胶囊提示并置忙按钮；自动触发全程静默（无感知、失败不打扰）。
+     * @param {{silent?: boolean, withFetch?: boolean}} options
+     *   silent 为真时不显示 loading 胶囊且失败只汇总不提示；withFetch 为真时先
+     *   批量同步「已打开标签页对应仓库」的远端（桌面；浏览器退化为当前仓库，
+     *   自动刷新语义），手动刷新只重读本地状态
+     * @returns {Promise<boolean>} 是否全部内容刷新成功
+     */
+    async function runGlobalRefresh({ silent = false, withFetch = false } = {}) {
+      if (!currentRepo) return false;
+      if (globalRefreshing) {
+        // 上一轮还在跑（批量远端同步可能耗时较长）：手动点击时给出反馈而非无响应
+        if (!silent) showToast('刷新正在进行中，请稍候');
+        return false;
+      }
+      globalRefreshing = true;
+      const btn = document.getElementById('refreshBtn');
+      if (!silent) {
+        if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+        setGlobalRefreshBar(true);
+      }
+      markGlobalRefreshStarted();
+      const failedParts = [];
+      // 各路刷新独立容错：单一路径失败不阻断其余内容，最后统一汇总
+      const track = (label, promise) => promise.catch(err => {
+        failedParts.push(label);
+        console.warn(`全局刷新 ${label} 失败:`, err && err.message);
+      });
+      try {
+        if (withFetch) await fetchOpenTabsRemotesSilently();
+        await Promise.all([
+          track('仓库列表', refreshRepoList()),
+          track('仓库状态', refreshRepoItems()),
+          track('MR 列表', refreshMergeRequests({ silent: true })),
+          track('远端分支', refreshRemoteBranches({ silent: true })),
+          track('本地分支', refreshLocalBranches({ silent: true })),
+          track('合并状态', refreshMergeState()),
+          // Diff 页正在看未提交/全量比对时后台预取一次：有变化浮提示条（点击应用），
+          // 不自动重渲染以免打断阅读；未在看或模式不匹配时立即返回
+          track('差异预取', maybePrefetchDiffUpdate()),
+          // MR 详情抽屉开着时静默重拉（refreshMode 保留滚动位置），抽屉内容不落后
+          ...(mrDrawerState.isOpen ? [track('MR 详情', refreshMergeRequestDetail())] : [])
+        ]);
+        if (failedParts.length > 0) {
+          // 静默（自动刷新）路径失败不打扰用户，由下次 tick 或手动刷新修正；
+          // 服务已知中断时不重复提示（DEF-006：恢复遮罩/提示条已承担告知职责）。
+          // 时间戳位置显示失败态，避免「同步中…」卡住造成失灵错觉
+          const meta = document.getElementById('autoRefreshMeta');
+          if (meta) meta.textContent = '同步失败，等待下轮';
+          if (!silent && !serviceKnownDown) showToast(`部分内容刷新失败：${failedParts.join('、')}`);
+          return false;
+        }
+        markGlobalRefreshDone();
+        return true;
+      } finally {
+        globalRefreshing = false;
+        if (!silent) {
+          setGlobalRefreshBar(false);
+          if (btn) { btn.disabled = false; btn.textContent = '全量刷新'; }
+        }
+      }
+    }
+
+    /* 全局自动刷新：按所选频率链式排队；到点静默刷新当前仓库全部可刷新内容，
+       并替全部「已打开标签页」批量同步远端。每个标签页（前台与后台）都跑自己的
+       tick——后台页面定时器只是被浏览器节流到分钟级粒度（档位周期下可接受的
+       时间差），数据在后台持续保鲜，切回标签无需补刷；服务端节流窗口保证
+       多标签页对同一仓库不重复 fetch。
+       保鲜基线由三处入口共同构成：启动首次刷新（bootstrapSilentRefresh，含后台
+       标签）、标签内切换项目后的静默刷新、本周期 tick；服务已知中断时跳过本
+       tick（不请求但保持队列） */
+    function scheduleGlobalAutoRefresh() {
+      if (globalAutoRefreshTimer) {
+        clearTimeout(globalAutoRefreshTimer);
+        globalAutoRefreshTimer = null;
       }
       const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
-      const interval = REMOTE_AUTO_FETCH_INTERVALS[mode];
+      const interval = GLOBAL_AUTO_REFRESH_INTERVALS[mode];
       if (!interval) return;
-      remoteAutoFetchTimer = setTimeout(async () => {
-        remoteAutoFetchTimer = null;
-        if (activeTab === 'remote' && currentRepo && !remoteAutoFetching && !document.hidden) {
-          remoteAutoFetching = true;
-          try {
-            const res = await fetch('/api/fetch-remotes', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ repoPath: currentRepo })
-            });
-            const data = await res.json();
-            if (data.ok) {
-              refreshRemoteBranches();
-            }
-          } catch {
-            // 网络层失败保持静默：自动刷新不打断用户，状态由手动刷新或下次 tick 修正
-          } finally {
-            remoteAutoFetching = false;
-          }
+      globalAutoRefreshTimer = setTimeout(() => {
+        globalAutoRefreshTimer = null;
+        // 后台标签页不再跳过 tick：hidden 只会让定时器触发粒度粗化（浏览器节流
+        // 到分钟级，档位周期下可接受），数据在后台持续保鲜，切回标签无需补刷。
+        // 批量远端同步经服务端节流窗口与前台标签页的代拉去重
+        if (currentRepo && !serviceKnownDown) {
+          // 不等待刷新完成：批量远端同步可能耗时较长（网络慢的仓库单仓可到 120s
+          // 超时），await 会把定时器链停在原地——锁占用期间后续周期全部跳过且
+          // 链条本身停止重排。触发即重排，互斥锁保证同一时刻只有一轮在跑
+          runGlobalRefresh({ silent: true, withFetch: true });
         }
-        scheduleRemoteAutoFetch();
+        scheduleGlobalAutoRefresh();
       }, interval);
     }
 
-    /* 读取自动刷新档位（初始化下拉与恢复持久化值） */
-    function initRemoteAutoFetchControl() {
-      const select = document.getElementById('remoteAutoFetchSelect');
+    /**
+     * 应用其他标签页同步来的全局自动刷新档位（幂等）：写存储、同步下拉显示、
+     * 值变化时重排本页定时器。各标签页周期一致但触发相位允许有差（用户接受），
+     * 服务端批量 fetch 的节流窗口负责去重，相位差不会造成重复拉取。
+     * @param {string} value - 同步来的档位 id；非法值回落 'off'
+     */
+    function applyExternalAutoRefreshSetting(value) {
+      const normalized = GLOBAL_AUTO_REFRESH_INTERVALS[value] ? value : 'off';
+      const current = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
+      // 值未变化（如重复广播）只对齐显示，不重排定时器（避免把已等待的相位清零）
+      if (current !== normalized) {
+        try { localStorage.setItem(REMOTE_AUTO_FETCH_STORAGE_KEY, normalized); } catch { /* 存储不可用时档位仅本次会话生效 */ }
+        scheduleGlobalAutoRefresh();
+      }
+      const select = document.getElementById('globalAutoRefreshSelect');
+      if (select && select.value !== normalized) select.value = normalized;
+    }
+
+    /* 读取全局自动刷新档位（初始化下拉与恢复持久化值；旧键值无缝沿用）。
+       档位是所有标签页共用的一份配置：修改后桌面模式经主进程 IPC 广播给其他
+       标签页（同源 localStorage 存储层虽共享，但运行中的其他页面实例不会重读，
+       需要显式同步）；浏览器模式监听 storage 事件达成同样的跨标签同步 */
+    function initGlobalAutoRefreshControl() {
+      const select = document.getElementById('globalAutoRefreshSelect');
       if (!select) return;
       const saved = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY);
-      select.value = REMOTE_AUTO_FETCH_INTERVALS[saved] ? saved : 'off';
+      select.value = GLOBAL_AUTO_REFRESH_INTERVALS[saved] ? saved : 'off';
       select.addEventListener('change', () => {
         localStorage.setItem(REMOTE_AUTO_FETCH_STORAGE_KEY, select.value);
-        scheduleRemoteAutoFetch();
+        scheduleGlobalAutoRefresh();
+        // 档位变更立即应用一次静默刷新：调快档位的意图通常是马上拿到新数据，
+        // 且时间戳立刻更新可即时确认新档位已生效；从切换时刻按新周期重排。
+        // 切到「从不」只停止周期不触发；上一轮未结束时由互斥锁跳过本轮
+        if (select.value !== 'off') runGlobalRefresh({ silent: true, withFetch: true });
+        if (isDesktop && typeof window.gitLens?.broadcastAutoRefreshSetting === 'function') {
+          try {
+            window.gitLens.broadcastAutoRefreshSetting(select.value);
+          } catch (err) {
+            console.warn('广播自动刷新档位失败:', err && err.message);
+          }
+        }
       });
-      scheduleRemoteAutoFetch();
+      // 接收其他标签页的档位变更：桌面走主进程转发（不回发发送方，无回声），
+      // 浏览器走同源 storage 事件（修改者自身天然收不到）
+      if (isDesktop && typeof window.gitLens?.onAutoRefreshSettingChanged === 'function') {
+        window.gitLens.onAutoRefreshSettingChanged(applyExternalAutoRefreshSetting);
+      }
+      window.addEventListener('storage', (e) => {
+        if (e.key === REMOTE_AUTO_FETCH_STORAGE_KEY) applyExternalAutoRefreshSetting(e.newValue);
+      });
+      scheduleGlobalAutoRefresh();
     }
+
+    // 标签页切换不做主动刷新：后台标签在启动时已刷过基线，远端引用由前台标签页
+    // 的自动刷新 tick 持续代为拉新（写盘），切回时数据无需重刷；需要最新视图时
+    // 用户可按 ⌘R 走静默刷新
 
     /* 合并前的新鲜度检查：距上次 fetch 超过阈值（或从未 fetch）时给出三选项——
        先刷新再合并（主按钮）/ 用当前快照直接合并（第三按钮）/ 取消合并。
@@ -7219,8 +8118,11 @@
       if (e.target.id === 'editWorktreeModal') closeEditWorktreeModal();
     });
     document.addEventListener('DOMContentLoaded', setupCommitsDrawerScrollGuard);
+    // 「全量刷新」走全局静默刷新：不清列表、保留滚动位置，顶部胶囊提示进度；
+    // 尚未选中仓库（如列表加载失败）时退回完整加载链路恢复错误态重试入口
     document.getElementById('refreshBtn').addEventListener('click', () => {
-      loadProjects();
+      if (currentRepo) runGlobalRefresh();
+      else loadProjects();
     });
     document.getElementById('searchInput').addEventListener('input', (e) => {
       searchKeyword = e.target.value;
@@ -7371,7 +8273,7 @@
       conflictEditorHighlight.scrollTop = conflictEditorTextarea.scrollTop;
       conflictEditorHighlight.scrollLeft = conflictEditorTextarea.scrollLeft;
     });
-    initRemoteAutoFetchControl();
+    initGlobalAutoRefreshControl();
 
     /* 创建 Worktree 弹层：分支变化重算默认目录/名称；目录/名称被手动修改后不再自动覆盖 */
     document.getElementById('createWtExistingSelect').addEventListener('change', updateCreateWtDefaults);
@@ -7558,6 +8460,16 @@
     // 仅桌面模式订阅服务状态；浏览器模式无 window.gitLens，覆盖层与提示条永不出现
     if (isDesktop && typeof window.gitLens?.onServiceState === 'function') {
       window.gitLens.onServiceState(handleServiceState);
+    }
+
+    // 菜单 ⌘R 软刷新：与「全量刷新」按钮同路径（保留列表与滚动位置、顶部胶囊
+    // 提示），不再整页重载把用户拽回列表头；⇧⌘R 强制刷新仍走整页 reload。
+    // 页面脚本未就绪时按键会被丢弃，再按一次即可
+    if (isDesktop && typeof window.gitLens?.onTriggerSoftRefresh === 'function') {
+      window.gitLens.onTriggerSoftRefresh(() => {
+        if (currentRepo) runGlobalRefresh();
+        else loadProjects();
+      });
     }
 
     loadProjects();

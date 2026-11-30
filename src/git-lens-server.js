@@ -24,6 +24,7 @@ import {
   getWorktreeDiff,
   getUncommittedDiff,
   getFileContentBuffer,
+  getFileLines,
   getMimeType,
   getWorktreeCommits,
   getWorktreeAheadBehind,
@@ -450,6 +451,78 @@ export function createGitLensServer(options) {
       }
     }
     return repos;
+  }
+
+  // 批量远端刷新节流：桌面多标签/浏览器多页面共享同一服务端，窗口内重复调用直接
+  // 跳过，避免并发对同一仓库 fetch 造成 git 锁冲突与重复网络开销
+  let lastBatchFetchAt = 0;
+
+  /**
+   * 批量刷新指定仓库的远端（逐仓库 git fetch --prune --all，受限并发）。
+   * 供全局自动刷新覆盖「已打开标签页对应的仓库」使用。安全边界：只处理扫描
+   * 配置内的仓库（与 discoverRepos 结果取交集，清单外路径一律忽略，自动刷新
+   * 永不触碰未配置目录）。与单仓库 fetchRemotes 共用同一容错口径——单个仓库
+   * 无远端（409）或网络失败只计入 failedCount，不影响其余仓库；枚举层异常才抛错。
+   * @param {{repos?: unknown, minIntervalMs?: number, concurrency?: number}} [options]
+   *   repos 为仓库绝对路径列表（非法项与清单外路径忽略）；minIntervalMs 为节流
+   *   窗口（调用方传自动刷新档位间隔，多标签页按同一窗口去重）；concurrency
+   *   为并发 fetch 的仓库数上限
+   * @returns {Promise<object>} ok 恒为 true（枚举受理即成功）；skipped 表示节流跳过
+   */
+  async function fetchRepoRemotesBatch({ repos = [], minIntervalMs = 0, concurrency = 4 } = {}) {
+    const now = Date.now();
+    if (minIntervalMs > 0 && now - lastBatchFetchAt < minIntervalMs) {
+      return {
+        ok: true,
+        skipped: true,
+        lastFetchedAt: lastBatchFetchAt ? new Date(lastBatchFetchAt).toISOString() : null
+      };
+    }
+    const discovered = await discoverRepos();
+    // 交集比较统一做 realpath 归一：macOS /tmp 等符号链接下，扫描路径与调用方
+    // 传入路径可能形式不同（/var/... vs /private/...），仅 resolve 会误判为清单外
+    const allowed = new Set();
+    for (const item of discovered) {
+      allowed.add(await fs.realpath(item.path).catch(() => path.resolve(item.path)));
+    }
+    const targets = [];
+    const seen = new Set();
+    const requested = Array.isArray(repos) ? repos.filter(item => typeof item === 'string' && item.trim() !== '') : [];
+    for (const repoPath of requested) {
+      const resolved = await fs.realpath(repoPath).catch(() => path.resolve(repoPath));
+      if (allowed.has(resolved) && !seen.has(resolved)) {
+        seen.add(resolved);
+        targets.push(resolved);
+      }
+    }
+    if (targets.length === 0) {
+      return { ok: true, skipped: false, total: 0, okCount: 0, failedCount: 0, results: [] };
+    }
+    const results = [];
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
+      while (cursor < targets.length) {
+        const repoPath = targets[cursor++];
+        try {
+          const result = await fetchRemotes(repoPath);
+          results.push({ repo: repoPath, ok: result.ok === true, output: result.ok ? '' : String(result.output || '') });
+        } catch (err) {
+          // 仓库级失败（无远端 409、超时等）计入结果不中断全局，其余仓库继续
+          results.push({ repo: repoPath, ok: false, output: err.message });
+        }
+      }
+    });
+    await Promise.all(workers);
+    lastBatchFetchAt = Date.now();
+    const failedCount = results.filter(item => !item.ok).length;
+    return {
+      ok: true,
+      skipped: false,
+      total: targets.length,
+      okCount: results.length - failedCount,
+      failedCount,
+      results
+    };
   }
 
   /**
@@ -1211,6 +1284,34 @@ export function createGitLensServer(options) {
         return res.end(buffer);
       }
 
+      // 8.6 API: 按行读取指定版本或工作区的文本文件内容（Diff 上下文扩展预览）。
+      // meta=1 时只返回 totalLines（供前端判断是否存在可扩展的未显示行）；
+      // count 默认 20、上限 500，与前端 DIFF_EXPAND_STEP/上限保持一致。
+      // 路径越界防护由 getFileLines 内的 getFileContentBuffer 承担，与 raw-file 同级。
+      if (pathname === '/api/file-lines' && req.method === 'GET') {
+        const repoPath = parsed.query.repoPath;
+        const revision = parsed.query.revision || 'HEAD';
+        const filePath = parsed.query.filePath;
+        const worktreePath = parsed.query.worktreePath || null;
+        if (!filePath) {
+          return sendJson(res, 400, { ok: false, error: '缺少 filePath 参数' });
+        }
+        const metaOnly = parsed.query.meta === '1';
+        const start = parsed.query.start ? parseInt(parsed.query.start, 10) : 1;
+        const count = parsed.query.count ? parseInt(parsed.query.count, 10) : 20;
+        try {
+          const result = await getFileLines(repoPath, revision, filePath, {
+            start,
+            count: metaOnly ? undefined : Math.min(count, 500),
+            worktreePath
+          });
+          return sendJson(res, 200, { ok: true, filePath, revision, ...result });
+        } catch (err) {
+          const status = err.statusCode || 500;
+          return sendJson(res, status, { ok: false, error: err.message });
+        }
+      }
+
       // 9. API: Worktree Prune
       if (pathname === '/api/prune-worktrees' && req.method === 'POST') {
         const { repoPath } = await readJson();
@@ -1256,6 +1357,21 @@ export function createGitLensServer(options) {
         const { repoPath } = await readJson();
         try {
           const result = await fetchRemotes(repoPath);
+          return sendJson(res, 200, result);
+        } catch (err) {
+          const status = err.statusCode || 500;
+          return sendJson(res, status, { ok: false, error: err.message });
+        }
+      }
+
+      // 13.1.2 批量刷新已打开标签页对应仓库的远端（全局自动刷新用）。只处理
+      // 扫描配置内的仓库（交集过滤，清单外路径忽略）；单仓库失败不抛错
+      // （口径同 13.1，只计入 failedCount）；minIntervalMs 毫秒内重复调用直接
+      // 跳过，多标签页共享服务端节流窗口，避免并发对同一仓库 fetch 锁冲突
+      if (pathname === '/api/fetch-remotes-batch' && req.method === 'POST') {
+        const { repos, minIntervalMs } = await readJson();
+        try {
+          const result = await fetchRepoRemotesBatch({ repos, minIntervalMs: Number(minIntervalMs) || 0 });
           return sendJson(res, 200, result);
         } catch (err) {
           const status = err.statusCode || 500;

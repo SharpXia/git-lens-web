@@ -131,7 +131,7 @@ test('桌面差异页：原生快捷键、源码定位、模式刷新与文件�
         nextDisabled: document.querySelector('[data-action="diff-find-next"]')?.disabled,
         matches: document.querySelectorAll('.diff-find-match').length,
         activeText: active?.textContent,
-        activeFile: active?.closest('.file-diff-card').querySelector('.file-path').textContent,
+        activeFile: active?.closest('.diff-file-card').querySelector('.diff-file-path').textContent,
       };
     });
   }
@@ -204,9 +204,9 @@ test('桌面差异页：原生快捷键、源码定位、模式刷新与文件�
     const identity = await page.evaluate(() => ({
       desktop: window.gitLens?.isDesktop, title: document.title,
       runtime: document.getElementById('desktopRuntimeInfo')?.textContent,
-      paths: Array.from(document.querySelectorAll('#diffResultsContainer .file-path'), el => el.textContent),
+      paths: Array.from(document.querySelectorAll('#diffResultsContainer .diff-file-path'), el => el.textContent),
       statuses: Array.from(document.querySelectorAll('#diffResultsContainer .file-status-badge'), el => el.textContent),
-      expanded: document.querySelectorAll('.file-diff-card.expanded').length,
+      expanded: document.querySelectorAll('.diff-file-card.expanded').length,
     }));
     assert.equal(identity.desktop, true);
     assert.ok(identity.title.includes('差异对比'));
@@ -268,7 +268,7 @@ test('桌面差异页：原生快捷键、源码定位、模式刷新与文件�
         left: mark.getBoundingClientRect().left, right: mark.getBoundingClientRect().right,
         top: mark.getBoundingClientRect().top, width: innerWidth,
         visibleTop: document.querySelector('.diff-tools-bar').getBoundingClientRect().bottom
-          + mark.closest('.file-diff-card').querySelector('.file-header').getBoundingClientRect().height,
+          + mark.closest('.diff-file-card').querySelector('.diff-file-header').getBoundingClientRect().height,
         scrollLeft: mark.closest('pre').scrollLeft,
       };
     });

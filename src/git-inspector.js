@@ -175,6 +175,56 @@ export async function getFileContentBuffer(repoPath, revision, filePath, worktre
   }
 }
 
+/** 按行读取的文件大小上限：本地审查场景下防止超大文件整段载入内存/网络 */
+const FILE_LINES_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * 按行范围读取指定版本或工作区的文本文件内容（供 Diff 上下文扩展预览使用）。
+ * 复用 getFileContentBuffer 的越界/符号链接防护；二进制与超大文件抛带
+ * statusCode 的中文错误，前端据此降级为不展示扩展按钮。
+ * @param {string} repoPath - 仓库根目录（revision=WORKTREE 时可省）
+ * @param {string} revision - git 版本（HEAD/SHA/分支名），'WORKTREE' 表示读工作区磁盘
+ * @param {string} filePath - 仓库内相对路径
+ * @param {object} [options]
+ * @param {number} [options.start=1] - 起始行号（1-based，闭区间）
+ * @param {number} [options.count] - 返回行数；缺省表示仅查询总行数（meta 模式，lines 为空）
+ * @param {string|null} [options.worktreePath=null] - revision=WORKTREE 时的读盘根目录
+ * @returns {Promise<{totalLines: number, start: number, end: number, lines: string[]}>}
+ */
+export async function getFileLines(repoPath, revision, filePath, options = {}) {
+  const { start = 1, count, worktreePath = null } = options;
+  if (!Number.isInteger(start) || start < 1) {
+    throw Object.assign(new Error('start 参数不合法，应为正整数行号'), { statusCode: 400 });
+  }
+  if (count !== undefined && (!Number.isInteger(count) || count < 1)) {
+    throw Object.assign(new Error('count 参数不合法，应为正整数'), { statusCode: 400 });
+  }
+  const buffer = await getFileContentBuffer(repoPath, revision, filePath, worktreePath);
+  if (!buffer) {
+    throw Object.assign(new Error('文件在指定版本中不存在'), { statusCode: 404 });
+  }
+  if (buffer.length > FILE_LINES_MAX_BYTES) {
+    throw Object.assign(new Error('文件过大，不支持按行扩展预览'), { statusCode: 413 });
+  }
+  const content = buffer.toString('utf8');
+  // 含 NUL 字节视为二进制内容，拒绝按行展示
+  if (content.includes('\0')) {
+    throw Object.assign(new Error('二进制文件不支持按行扩展预览'), { statusCode: 415 });
+  }
+  const allLines = content.split('\n');
+  // 结尾换行符产生的尾部空串不是真实行
+  if (allLines.length > 0 && allLines[allLines.length - 1] === '') allLines.pop();
+  const totalLines = allLines.length;
+  if (count === undefined) {
+    return { totalLines, start: 0, end: 0, lines: [] };
+  }
+  // slice 越界安全：start 超过总行数时得到空数组
+  const lines = allLines.slice(start - 1, start - 1 + count)
+    // 容错 CRLF：行内容不携带残留的回车符
+    .map(line => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  return { totalLines, start, end: start - 1 + lines.length, lines };
+}
+
 /**
  * 检查路径是否是有效的 Git 仓库
  */

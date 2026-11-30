@@ -1002,7 +1002,8 @@ button:disabled {
   white-space: nowrap;
 }
 
-.file-diff-card {
+/* Diff 文件卡片（差异视图与提交侧栏共用，抽屉差异用 .commits-drawer 覆盖） */
+.diff-file-card {
   background: var(--code-bg);
   border: 1px solid var(--border);
   margin-bottom: 12px;
@@ -1011,13 +1012,13 @@ button:disabled {
   overflow: clip;
   transition: border-color 0.2s ease;
 }
-.file-diff-card:hover {
+.diff-file-card:hover {
   border-color: var(--border-strong);
 }
-.file-diff-card.expanded {
+.diff-file-card.expanded {
   border-color: var(--accent-border-soft);
 }
-.file-header {
+.diff-file-header {
   background: var(--code-elev-bg);
   padding: 10px 16px;
   display: flex;
@@ -1029,20 +1030,20 @@ button:disabled {
   transition: background 0.12s ease;
   gap: 12px;
 }
-.file-header:hover {
+.diff-file-header:hover {
   background: var(--card-alt);
 }
-.file-diff-card.expanded .file-header {
+.diff-file-card.expanded .diff-file-header {
   border-bottom-color: var(--border);
   position: sticky;
   top: var(--diff-toolbar-height, 0px);
   z-index: 10;
 }
-.file-header:focus-visible {
+.diff-file-header:focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: -2px;
 }
-.file-title-left {
+.diff-file-title {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1052,11 +1053,11 @@ button:disabled {
   font-family: var(--font-mono);
   min-width: 0;
 }
-.file-title-left > :not(.file-path),
-.file-header > :last-child {
+.diff-file-title > :not(.diff-file-path),
+.diff-file-header > :last-child {
   flex-shrink: 0;
 }
-.file-path {
+.diff-file-path {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1071,18 +1072,18 @@ button:disabled {
 .status-added { background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border-soft); }
 .status-deleted { background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger-border-soft); }
 
-.file-arrow {
+.diff-file-arrow {
   color: var(--text-muted);
   font-size: 11px;
   transition: transform 0.2s ease;
 }
-.file-diff-card.expanded .file-arrow {
+.diff-file-card.expanded .diff-file-arrow {
   transform: rotate(90deg);
 }
-.file-body {
+.diff-file-body {
   display: none;
 }
-.file-diff-card.expanded .file-body {
+.diff-file-card.expanded .diff-file-body {
   display: block;
 }
 
@@ -1155,10 +1156,14 @@ button:disabled {
   color: var(--text-muted);
   border: 1px solid var(--border);
 }
+/* 结构化 Diff 行：双行号 gutter（sticky 贴左，横向滚动时序号列保持可见）+ 行内容。
+   普通行显式铺 code-bg，保证 gutter 背景继承后滚动遮挡不穿帮 */
 .diff-line {
-  padding: 1px 16px;
-  white-space: pre;
-  display: block;
+  display: flex;
+  align-items: baseline;
+  padding: 1px 0;
+  background: var(--code-bg);
+  white-space: normal;
 }
 .diff-line.line-add {
   background-color: var(--diff-add-bg);
@@ -1181,6 +1186,107 @@ button:disabled {
   border-bottom: 1px solid var(--border-muted);
   margin-top: 6px;
 }
+.diff-line.line-eof {
+  color: var(--text-muted);
+  font-style: italic;
+}
+.diff-line-gutter {
+  flex: 0 0 auto;
+  display: flex;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  /* 继承所在行的染色背景，滚动时序号列遮住下方内容 */
+  background: inherit;
+  user-select: none;
+}
+.diff-line-no {
+  min-width: 3.2em;
+  padding: 0 8px;
+  text-align: right;
+  font-size: 11px;
+  line-height: inherit;
+  color: var(--text-muted);
+}
+.diff-line-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre;
+  padding: 0 16px 0 8px;
+}
+/* hunk 下方未显示区域的提示条：向下加号 + 剩余行数（上方入口在 @@ 行行号位） */
+.diff-expand-row {
+  display: flex;
+  align-items: stretch;
+  background: var(--code-bg);
+}
+.diff-expand-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 2px 8px;
+}
+.diff-expand-btn {
+  flex: 0 0 auto;
+  min-width: 24px;
+  height: 18px;
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  background: var(--code-elev-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.diff-expand-btn:hover {
+  color: var(--text-bright);
+  border-color: var(--border-strong);
+  background: var(--card-alt);
+}
+.diff-expand-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* @@ 行行号位上的向上扩展按钮：替换双行号单元格的位置 */
+.diff-expand-inline {
+  margin: 1px 4px;
+}
+.diff-expand-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* ---- Diff 页比对内容变化提示条：静默刷新预取到新差异时不自动重渲染（避免
+     打断阅读与丢展开态），浮出提示条由用户点击后应用预取结果 ---- */
+.diff-stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border-soft);
+  border-radius: var(--radius-md);
+}
+.diff-stale-banner-text { color: var(--accent-hover); }
+.diff-stale-banner button {
+  height: var(--h-control-sm);
+  font-size: 12px;
+  padding: 0 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .empty-diff-box {
   padding: 48px;
   text-align: center;
@@ -1743,17 +1849,6 @@ button:disabled {
   font-family: var(--font-mono);
   font-size: 12px;
 }
-.commit-detail-file-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-}
-.commit-detail-file-stats {
-  flex-shrink: 0;
-}
 .commit-detail-loading {
   padding: 4px 0;
   color: var(--text-muted);
@@ -1793,61 +1888,29 @@ button:disabled {
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
-.commit-diff-file-card {
+/* 提交抽屉内的 Diff 文件卡片：结构与差异视图共用 .diff-file-card，
+   仅保留抽屉特有的紧凑间距、字号与吸顶偏移覆盖 */
+.commits-drawer .diff-file-card {
   margin-bottom: 8px;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  overflow: clip;
 }
-.commit-diff-file-header {
-  display: flex;
-  justify-content: space-between;
+.commits-drawer .diff-file-header {
   align-items: baseline;
-  gap: 8px;
-  margin-bottom: 0;
   padding: 8px;
   background: var(--code-bg);
   font-family: var(--font-mono);
   font-size: 12px;
-  cursor: pointer;
-  user-select: none;
+  gap: 8px;
 }
-.commit-diff-file-header:focus-visible {
-  outline: 1px solid var(--accent);
+.commits-drawer .diff-file-header:focus-visible {
   outline-offset: 2px;
 }
-.commit-diff-file-card.expanded .commit-diff-file-header {
-  margin-bottom: 6px;
-  position: sticky;
+.commits-drawer .diff-file-card.expanded .diff-file-header {
   /* 负偏移抵消滚动容器顶部内边距，吸顶标题贴住抽屉可视区上缘而非内容区边缘 */
   top: calc(-1 * var(--drawer-body-pad-top, 0px));
-  z-index: 10;
   box-shadow: 0 1px 0 var(--border);
 }
-.commit-diff-file-arrow {
-  flex: 0 0 auto;
-  width: 12px;
-  color: var(--text-muted);
-  transition: transform 150ms ease;
-}
-.commit-diff-file-card.expanded .commit-diff-file-arrow {
-  transform: rotate(90deg);
-}
-.commit-diff-file-body {
-  display: none;
+.commits-drawer .diff-file-body {
   padding: 0 8px 6px;
-}
-.commit-diff-file-card.expanded .commit-diff-file-body {
-  display: block;
-}
-.commit-diff-file-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
 }
 .commit-diff-empty {
   padding: 2px 0;
@@ -2113,6 +2176,59 @@ button:disabled {
   align-items: center;
   gap: 7px;
 }
+
+/* ---- 全局刷新：顶部提示胶囊（手动「全量刷新」期间的全局 loading）。
+     不遮内容不拦点击；与 service-stopped-bar 同位不同色，z-index 1500
+     高于弹层(1150)低于服务状态覆盖层(2000)。自动刷新无感知不经过本胶囊 ---- */
+.global-refresh-bar {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-10px);
+  z-index: 1500;
+  padding: 6px 16px;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--card-elev);
+  border: 1px solid var(--accent-border-soft);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-float);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.global-refresh-bar[data-visible="1"] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+.global-refresh-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: service-spin 0.9s linear infinite;
+}
+
+/* ---- 全局自动刷新设置（project-bar 内）：label + 档位下拉 + 上次同步时间戳 ---- */
+.project-autofetch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.project-autofetch-group .picker-label span { font-size: 12px; color: var(--text-muted); }
+.project-autofetch-group .picker-select { min-width: 104px; }
+.autofetch-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+/* 时间戳未产生前（:empty）不占位，避免刷新前顶栏出现空洞 */
+.autofetch-meta:empty { display: none; }
 
 /* ===== 远端分支管理 Tab ===== */
 .remote-toolbar {
@@ -2386,20 +2502,6 @@ button:disabled {
   background: var(--danger-soft);
   border-color: var(--danger);
 }
-.remote-autofetch-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: nowrap;
-  white-space: nowrap;
-  flex-shrink: 0;
-  /* 自动刷新是设置项而非动作：用分隔线与左侧动作按钮在视觉上分组 */
-  padding-left: 14px;
-  border-left: 1px solid var(--border);
-  margin-left: 4px;
-}
-.remote-autofetch-group .picker-label span { font-size: 12px; color: var(--text-muted); }
-.remote-autofetch-group .picker-select { min-width: 110px; }
 .wt-name-badge {
   background: var(--accent-soft);
   color: var(--accent-hover);
@@ -2758,12 +2860,14 @@ html[data-theme="macos"] .tab-btn.active {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
 }
 
-/* 列表选中行：系统蓝填充白字 */
+/* 列表选中行：系统蓝填充白字（macOS 专属）。
+   此前 name 一行丢失主题前缀，白色硬编码泄漏到全部主题——亮色主题下白字
+   配浅底不可读；非 macOS 主题选中行文字统一回落主题文本色（亮色近黑/暗色近白） */
 html[data-theme="macos"] .repo-item.selected {
   background: var(--accent);
   border-left: none;
 }
-.repo-item.selected .repo-item-name,
+html[data-theme="macos"] .repo-item.selected .repo-item-name,
 html[data-theme="macos"] .repo-item.selected .repo-item-group { color: #ffffff; }
 html[data-theme="macos"] .repo-item.selected .star-icon { color: rgba(255, 255, 255, 0.9); }
 
