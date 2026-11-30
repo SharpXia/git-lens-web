@@ -2054,6 +2054,28 @@ function registerIpc() {
 
   ipcMain.handle('git-lens:choose-directory', () => showDirectoryDialog());
 
+  // 汇总已打开标签页当前访问的仓库路径（去重，保持标签顺序）。
+  // 供页面全局自动刷新批量同步远端使用：仓库从各标签视图实时 URL 的 repo 参数
+  // 解析（页面会经 history.pushState 更新地址，动态取值才能跟随标签内切仓）；
+  // URL 尚无 repo 参数（加载中/未选中仓库）的标签不计入。
+  ipcMain.handle('git-lens:get-open-tab-repos', () => {
+    const repos = [];
+    const seen = new Set();
+    for (const tab of tabs) {
+      if (!isViewAlive(tab.view)) continue;
+      try {
+        const repo = new URL(tab.view.webContents.getURL()).searchParams.get('repo');
+        if (repo && !seen.has(repo)) {
+          seen.add(repo);
+          repos.push(repo);
+        }
+      } catch {
+        // 无效 URL（空白页/加载中）的标签忽略
+      }
+    }
+    return repos;
+  });
+
   ipcMain.on('git-lens:subscribe-service-state', (event) => {
     // 订阅即回发当前状态，避免页面错过最近一次变化
     event.sender.send('git-lens:service-state', rendererServiceState());

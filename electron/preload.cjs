@@ -46,6 +46,15 @@ const gitLens = {
   },
 
   /**
+   * 读取已打开标签页当前访问的仓库路径列表（去重，保持标签顺序）。
+   * 供全局自动刷新批量同步远端使用；URL 尚无 repo 参数的标签不计入。
+   * @returns {Promise<string[]>} 仓库绝对路径列表
+   */
+  getOpenTabRepos() {
+    return ipcRenderer.invoke('git-lens:get-open-tab-repos');
+  },
+
+  /**
    * 打开原生目录选择对话框。
    * @returns {Promise<string|null>} 选择的目录绝对路径；取消返回 null
    */

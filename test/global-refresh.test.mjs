@@ -117,6 +117,13 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
   await pollUntilAsync(async () => /^上次同步 \d{2}:\d{2}:\d{2}$/.test(await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '')), 5000);
 
   /* ---- 静默全局刷新（自动刷新执行体）：成功返回且胶囊全程不出现 ---- */
+  // 桌面标签仓库枚举：单标签场景应返回当前仓库，供批量远端同步使用
+  const openTabRepos = await page.evaluate(() => window.gitLens.getOpenTabRepos());
+  assert.ok(Array.isArray(openTabRepos) && openTabRepos.length >= 1, 'getOpenTabRepos 应返回已打开标签仓库');
+  assert.ok(
+    await page.evaluate(() => window.gitLens.getOpenTabRepos().then(list => list.includes(currentRepo))),
+    '标签仓库列表应包含当前仓库'
+  );
   await page.evaluate(() => window.scrollTo(0, 250));
   const silentOk = await page.evaluate(() => runGlobalRefresh({ silent: true, withFetch: true }));
   assert.equal(silentOk, true, '静默全局刷新应成功');

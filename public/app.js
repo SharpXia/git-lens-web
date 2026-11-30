@@ -6572,22 +6572,48 @@
     }
 
     /**
-     * 静默 fetch 全部远端（仅自动刷新使用）：git 层失败（网络/凭据/超时）不提示，
-     * 结果由紧随其后的清单拉取体现；网络层失败同样静默，由下次 tick 修正。
+     * 静默同步「已打开标签页对应仓库」的远端（仅自动刷新使用）。
+     * 桌面模式：取标签页仓库列表经 /api/fetch-remotes-batch 批量 fetch——
+     * 可见标签页的 tick 会替后台标签页把远端拉新（后台标签被节流不跑 tick）；
+     * 服务端节流窗口取自动刷新档位间隔，多标签页同一窗口内只刷一次。
+     * 浏览器模式无标签页概念，退化为仅刷新当前仓库。
+     * git 层失败（网络/凭据/无远端）不提示，结果由紧随其后的清单拉取体现。
      */
-    async function fetchRemotesSilently() {
+    async function fetchOpenTabsRemotesSilently() {
+      const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
+      const minIntervalMs = GLOBAL_AUTO_REFRESH_INTERVALS[mode] || 0;
       try {
-        const res = await fetch('/api/fetch-remotes', {
+        let endpoint = '/api/fetch-remotes';
+        const body = { repoPath: currentRepo };
+        const tabRepos = isDesktop && typeof window.gitLens?.getOpenTabRepos === 'function'
+          ? await window.gitLens.getOpenTabRepos()
+          : null;
+        if (Array.isArray(tabRepos)) {
+          endpoint = '/api/fetch-remotes-batch';
+          // 自己也在标签集合里（当前标签必然已打开）；防御 API 返回缺自己时补上，
+          // 保证「当前仓库先 fetch 再拉清单」的时序成立
+          body.repos = tabRepos.includes(currentRepo) ? tabRepos : [...tabRepos, currentRepo];
+          body.minIntervalMs = minIntervalMs;
+        }
+        const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repoPath: currentRepo })
+          body: JSON.stringify(body)
         });
         const data = await res.json();
         if (!data.ok) {
-          console.warn('自动刷新 fetch 远端失败:', String(data.output || data.error || '未知原因').split('\n').pop());
+          console.warn('自动刷新远端失败:', String(data.output || data.error || '未知原因').split('\n').pop());
+          return;
+        }
+        if (data.skipped) {
+          // 其他标签页刚在同一节流窗口内刷过：跳过不重复 fetch，远端引用同样新鲜
+          return;
+        }
+        if (data.failedCount > 0) {
+          console.warn(`自动刷新远端：${data.okCount}/${data.total} 个仓库成功，${data.failedCount} 个失败（多为无远端或网络不可达）`);
         }
       } catch (err) {
-        console.warn('自动刷新 fetch 远端网络失败:', err && err.message);
+        console.warn('自动刷新远端网络失败:', err && err.message);
       }
     }
 
@@ -6597,8 +6623,9 @@
      * MR 详情抽屉。总览列表全程不重建、各清单保留滚动位置，用户停留的阅读位置不动。
      * 手动触发展示顶部胶囊提示并置忙按钮；自动触发全程静默（无感知、失败不打扰）。
      * @param {{silent?: boolean, withFetch?: boolean}} options
-     *   silent 为真时不显示 loading 胶囊且失败只汇总不提示；withFetch 为真时先执行
-     *   git fetch --prune --all 同步远端（自动刷新语义），手动刷新只重读本地状态
+     *   silent 为真时不显示 loading 胶囊且失败只汇总不提示；withFetch 为真时先
+     *   批量同步「已打开标签页对应仓库」的远端（桌面；浏览器退化为当前仓库，
+     *   自动刷新语义），手动刷新只重读本地状态
      * @returns {Promise<boolean>} 是否全部内容刷新成功
      */
     async function runGlobalRefresh({ silent = false, withFetch = false } = {}) {
@@ -6616,7 +6643,7 @@
         console.warn(`全局刷新 ${label} 失败:`, err && err.message);
       });
       try {
-        if (withFetch) await fetchRemotesSilently();
+        if (withFetch) await fetchOpenTabsRemotesSilently();
         await Promise.all([
           track('仓库列表', refreshRepoList()),
           track('仓库状态', refreshRepoItems()),
@@ -6644,9 +6671,11 @@
       }
     }
 
-    /* 全局自动刷新：按所选频率链式排队；到点静默刷新当前仓库全部可刷新内容
-       （含 fetch 远端）。页面不可见或服务已知中断时跳过本 tick（不请求但保持队列），
-       回到前台后由 visibilitychange 补刷或下一个周期恢复工作 */
+    /* 全局自动刷新：按所选频率链式排队；到点静默刷新当前仓库全部可刷新内容，
+       并替全部「已打开标签页」批量同步远端（后台标签页被节流不跑 tick，
+       由前台标签页代劳；服务端节流窗口保证多标签页不重复 fetch）。
+       页面不可见或服务已知中断时跳过本 tick（不请求但保持队列），
+       切回本标签页时由 visibilitychange 按周期补刷 */
     function scheduleGlobalAutoRefresh() {
       if (globalAutoRefreshTimer) {
         clearTimeout(globalAutoRefreshTimer);
@@ -6677,8 +6706,10 @@
       scheduleGlobalAutoRefresh();
     }
 
-    // 页面回到前台时若距上次成功同步已超过一个周期，立即补一次静默刷新，
-    // 避免长时间后台（tick 全部被跳过）后看到陈旧数据
+    // 标签页切回前台（Electron 标签切换 / 浏览器标签切回）时，若距上次成功同步
+    // 已超过一个刷新周期，立即补一次静默刷新——后台期间 tick 全部被跳过，
+    // 切回瞬间的这次补刷保证用户「第一次切到该项目」看到的就是最新数据；
+    // 刚同步过（未超周期）则不重复刷，避免无谓请求
     document.addEventListener('visibilitychange', () => {
       if (document.hidden || !currentRepo || serviceKnownDown || globalRefreshing) return;
       const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
