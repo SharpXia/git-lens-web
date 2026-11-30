@@ -3624,12 +3624,136 @@
       await openCommitsDrawer(worktreePath, false, true, ref, base);
     }
 
+    /* ================= Diff 页比对内容变化提示（预取 + 点击应用） =================
+       静默刷新不直接重拉 Diff 页内容（会丢展开态/查找态/滚动位置），改为后台预取
+       一次当前比对：仅未提交/全量两种模式受工作区变化影响（仅已提交模式忽略），
+       摘要指纹与正在展示的结果不一致时浮出提示条，用户点击后直接渲染预取结果
+       （免二次计算）。无变化则全程无感 */
+
+    // 预取状态：参数与当前视图一致的新比对结果；提示条是否已浮出
+    let diffPrefetchSeq = 0;
+    let diffPrefetch = null;
+    let diffStaleNotified = false;
+
+    /** 轻量字符串哈希（djb2），用于把 patch 全文折进变化指纹 */
+    function hashDiffString(str) {
+      let hash = 5381;
+      for (let i = 0; i < str.length; i++) hash = ((hash << 5) + hash + str.charCodeAt(i)) >>> 0;
+      return hash.toString(36);
+    }
+
+    /**
+     * 计算比对结果的变化指纹：同步徽标、模式计数、逐文件路径/状态/增删行数
+     * 与 patch 全文哈希。同文件数不同内容（等行数改动）也能识别。
+     */
+    function diffFingerprint(diff) {
+      const files = diff.files || [];
+      const summary = files.map(f => `${f.filePath}:${f.status || ''}:${f.added || 0}:${f.deleted || 0}`).join('|');
+      const patches = files.map(f => hashDiffString(f.patch || '')).join(',');
+      return `${Number(diff.ahead) || 0}/${Number(diff.behind) || 0}/${JSON.stringify(diff.counts || {})}|${summary}|${patches}`;
+    }
+
+    /**
+     * 静默刷新期间预取当前 Diff 比对（仅在 Diff 页且模式为未提交/全量时执行），
+     * 与正在展示的结果比对指纹，有变化则浮出提示条并暂存结果供点击直接应用。
+     * 失败全程静默：提示条是增强能力，不可用时不影响刷新主链路。
+     */
+    async function maybePrefetchDiffUpdate() {
+      if (activeTab !== 'diff' || !currentDiffComparison || !currentRepo) return;
+      if (currentDiffMode !== 'uncommitted' && currentDiffMode !== 'all') return;
+      const base = currentDiffBase;
+      const target = currentDiffTarget;
+      const mode = currentDiffMode;
+      const seq = ++diffPrefetchSeq;
+      const baseRef = splitRefIdentity(base);
+      const targetRef = splitRefIdentity(target);
+      const params = new URLSearchParams({
+        path: currentRepo,
+        sourceType: baseRef.kind,
+        source: baseRef.value,
+        targetType: targetRef.kind,
+        target: targetRef.value,
+        mode
+      });
+      try {
+        const res = await fetch(`/api/diff-refs?${params}`);
+        const data = await res.json();
+        // 视图已切换（重新比对/换模式/换仓库）时丢弃过期预取
+        if (seq !== diffPrefetchSeq) return;
+        if (!data.ok) {
+          console.warn('差异预取失败:', String(data.error || `HTTP ${res.status}`));
+          return;
+        }
+        const diff = data.diff;
+        if (diffFingerprint(diff) === diffFingerprint(currentDiffComparison)) return;
+        diffPrefetch = { base, target, mode, diff };
+        showDiffStaleBanner(mode);
+      } catch (err) {
+        console.warn('差异预取失败:', err && err.message);
+      }
+    }
+
+    /**
+     * 在 Diff 结果区顶部浮出变化提示条；已浮出则只更新文案不重复插入。
+     * @param {string} mode - 当前比对模式（决定提示文案）
+     */
+    function showDiffStaleBanner(mode) {
+      const container = document.getElementById('diffResultsContainer');
+      if (!container) return;
+      const message = mode === 'all'
+        ? '比对内容已有变化（含已提交与未提交）'
+        : '未提交内容已有变化';
+      let banner = document.getElementById('diffStaleBanner');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'diffStaleBanner';
+        banner.className = 'diff-stale-banner';
+        banner.innerHTML = `
+          <span class="diff-stale-banner-text"></span>
+          <button type="button" class="btn-outline" data-action="diff-apply-stale" title="应用已预取的最新比对结果">刷新差异</button>
+        `;
+        bindActions(banner, { 'diff-apply-stale': () => applyPrefetchedDiff() });
+        container.insertBefore(banner, container.firstChild);
+      }
+      banner.querySelector('.diff-stale-banner-text').textContent = message;
+      diffStaleNotified = true;
+    }
+
+    /** 清除差异变化提示条与预取结果（全量渲染 / 视图切换后调用） */
+    function clearDiffStaleState() {
+      diffPrefetchSeq++; // 作废在途预取
+      diffPrefetch = null;
+      diffStaleNotified = false;
+      document.getElementById('diffStaleBanner')?.remove();
+    }
+
+    /**
+     * 点击提示条：直接渲染预取的最新比对（免二次计算）。
+     * 预取参数与当前视图不一致（用户中途改了选择器）时丢弃并只清提示条。
+     */
+    function applyPrefetchedDiff() {
+      const prefetched = diffPrefetch;
+      if (!prefetched) {
+        clearDiffStaleState();
+        return;
+      }
+      if (prefetched.base !== currentDiffBase || prefetched.target !== currentDiffTarget || prefetched.mode !== currentDiffMode) {
+        clearDiffStaleState();
+        return;
+      }
+      currentDiffComparison = prefetched.diff;
+      if (prefetched.diff.effectiveMode) currentDiffMode = prefetched.diff.effectiveMode;
+      renderDiffView(prefetched.diff);
+    }
+
     /* 渲染两个 Worktree 或分支之间的 Diff 视图 */
     function renderDiffView(diff, preserveShell = false) {
       const container = document.getElementById('diffResultsContainer');
       const restoreFindFocus = document.activeElement?.id === 'diffFindInput';
       // 新 Diff 数据意味着旧的扩展上下文全部作废
       clearDiffExpandState('diffview');
+      // 全量渲染意味着比对内容已是最新的（拉取或点击应用预取），变化提示条作废
+      clearDiffStaleState();
       const files = diff.files || [];
       // 服务端数值字段统一收敛为数字后再进 HTML 插值，保证异常响应也不会注入标记
       const ahead = Number(diff.ahead) || 0;
@@ -6673,6 +6797,9 @@
           track('远端分支', refreshRemoteBranches({ silent: true })),
           track('本地分支', refreshLocalBranches({ silent: true })),
           track('合并状态', refreshMergeState()),
+          // Diff 页正在看未提交/全量比对时后台预取一次：有变化浮提示条（点击应用），
+          // 不自动重渲染以免打断阅读；未在看或模式不匹配时立即返回
+          track('差异预取', maybePrefetchDiffUpdate()),
           // MR 详情抽屉开着时静默重拉（refreshMode 保留滚动位置），抽屉内容不落后
           ...(mrDrawerState.isOpen ? [track('MR 详情', refreshMergeRequestDetail())] : [])
         ]);

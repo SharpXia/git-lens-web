@@ -226,6 +226,25 @@ test('桌面全局刷新：启动首次刷新、手动刷新保位、胶囊反�
     '软刷新不得清空总览列表'
   );
 
+  /* ---- Diff 页比对变化提示：未提交模式预取检测 → 提示条 → 点击应用预取 ----
+     基线需先有一处未提交修改（干净工作区是空态无法比较卡片），再制造内容级
+     变化（等行数改内容 + 新增文件），静默刷新应浮提示条而不自动重渲染 */
+  const wt1Path = path.join(fixture.repos, '刷新验证-wt1');
+  await fs.writeFile(path.join(wt1Path, 'src/feature.js'), 'const feature1 = 100;\n');
+  await page.evaluate((wtPath) => viewUncommittedDiff(wtPath), wt1Path);
+  await pollUntilAsync(() => page.evaluate(() => document.querySelectorAll('#diffResultsContainer .diff-file-card').length > 0), 15000);
+  await fs.writeFile(path.join(wt1Path, 'src/feature.js'), 'const feature1 = 999;\n');
+  await fs.writeFile(path.join(wt1Path, 'src/new-change.js'), 'const fresh = true;\n');
+  await page.evaluate(() => runGlobalRefresh({ silent: true, withFetch: true }));
+  await pollUntilAsync(() => page.evaluate(() => !!document.getElementById('diffStaleBanner')), 20000, { describe: '静默刷新应检测到未提交变化并浮出提示条' });
+  assert.ok(
+    !(await page.evaluate(() => Array.from(document.querySelectorAll('#diffResultsContainer .diff-file-title'), el => el.textContent).join('')).then(t => t.includes('new-change.js'))),
+    '提示条出现时 diff 内容不应自动重渲染'
+  );
+  await page.evaluate(() => document.querySelector('#diffStaleBanner [data-action="diff-apply-stale"]').click());
+  await pollUntilAsync(async () => (await page.evaluate(() => Array.from(document.querySelectorAll('#diffResultsContainer .diff-file-title'), el => el.textContent).join(''))).includes('new-change.js'), 10000, { describe: '点击提示条应应用预取差异并展示新文件' });
+  assert.equal(await page.evaluate(() => document.getElementById('diffStaleBanner')), null, '应用预取后提示条应消失');
+
   /* ---- 档位全局同步：一个标签页修改档位，其他标签页下拉与存储实时跟随 ---- */
   await pollUntilAsync(() => pageMr.evaluate(() => !!document.getElementById('globalAutoRefreshSelect')), 15000);
   await page.evaluate(() => {
