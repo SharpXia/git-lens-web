@@ -1,11 +1,12 @@
 /**
- * Diff 上下文扩展预览（文件块加号扩展 20 行）的浏览器渲染与交互测试。
+ * Diff 上下文扩展预览（@@ 行 ＋ 向上倒序加载 / 尾条 ＋ 向下扩展）的渲染与交互测试。
  *
  * 覆盖：
- * - 结构化渲染：双行号 gutter、hunk 间未显示区域提示条与加号按钮
- * - 向下/向上扩展：每次 20 行、按钮随剩余段边界移动、扩尽后按钮消失
- * - 扩展行的行号与内容正确（读取目标版本内容）
- * - 文件收起后扩展状态重置（重新展开回到初始 hunk 视图）
+ * - 结构化渲染：双行号 gutter、@@ 行行号位的向上 ＋、下方剩余提示条
+ * - 向上扩展：从改动区域顶部倒序加载（每次 20 行），@@ 范围随实际显示行更新
+ * - 向下扩展：从改动区域底部顺序加载，按钮随显示边界移动，扩尽后消失
+ * - 扩展行的行号（old/new 双列）与内容正确（读取目标版本内容）
+ * - 文件收起后扩展状态重置（@@ 恢复原范围、按钮恢复初始）
  * - 无 @@ 头的非标准 diff 回退纯文本渲染（无行号、无按钮）
  * - 行号结构下查找源码功能仍命中
  * 起真服务 + Playwright chromium 驱动真实页面，fixture 在 /tmp 自建。
@@ -70,7 +71,7 @@ async function renderSelfDiff(page, fixture) {
   }, fixture);
 }
 
-/** 读取指定文件卡片内结构化行与扩展按钮的快照 */
+/** 读取指定文件卡片内结构化行、@@ 头文本与扩展按钮的快照 */
 async function readCardState(page, filePath) {
   return page.evaluate((filePath) => {
     const card = [...document.querySelectorAll('#diffResultsContainer .diff-file-card')]
@@ -79,6 +80,7 @@ async function readCardState(page, filePath) {
     const body = card.querySelector('.diff-file-body');
     const rows = [...body.querySelectorAll('.diff-line')].map(row => ({
       newLine: row.querySelector('.diff-line-no.new')?.textContent || '',
+      oldLine: row.querySelector('.diff-line-no.old')?.textContent || '',
       text: row.querySelector('.diff-line-content')?.textContent || '',
     }));
     const buttons = [...body.querySelectorAll('.diff-expand-btn')].map(btn => ({
@@ -89,6 +91,15 @@ async function readCardState(page, filePath) {
     const hints = [...body.querySelectorAll('.diff-expand-hint')].map(el => el.textContent);
     return { expanded: card.classList.contains('expanded'), rows, buttons, hints };
   }, filePath);
+}
+
+/** 提取 @@ 头的范围段（git 会附带函数上下文后缀，行尾还有剩余行数提示，断言只看范围段） */
+function hunkHeaderOf(state) {
+  const header = state.rows.find(row => row.text.startsWith('@@'));
+  assert.ok(header, '应存在 @@ 头行');
+  const match = header.text.match(/^@@ [^@]* @@/);
+  assert.ok(match, '@@ 头应包含范围段');
+  return match[0];
 }
 
 async function clickExpand(page, filePath, dir, start) {
@@ -102,7 +113,7 @@ async function clickExpand(page, filePath, dir, start) {
   }, { filePath, dir, start });
 }
 
-test('Diff 上下文扩展预览：双向扩展、按钮移动、扩尽消失与收起重置', { timeout: 120000 }, async (t) => {
+test('Diff 上下文扩展预览：@@ 行 ＋ 倒序加载、范围更新、扩尽消失与收起重置', { timeout: 120000 }, async (t) => {
   const root = await fs.realpath(await fs.mkdtemp('/tmp/git-lens-diff-expand-'));
   let instance;
   let browser;
@@ -124,8 +135,8 @@ test('Diff 上下文扩展预览：双向扩展、按钮移动、扩尽消失与
   // U3 下 hunk 覆盖 22..28 行，顶部 gap 为 1..21、尾部 gap 为 29..50
   const hunkCtxLine = 'line-22';
 
-  await t.test('初始渲染：行号 gutter、提示条与按钮就位', async () => {
-    // 等待 meta（总行数）探明后重渲染补出尾部按钮
+  await t.test('初始渲染：行号 gutter、@@ 行行号位 ＋ 与下方提示条就位', async () => {
+    // 等待 meta（总行数）探明后重渲染补出尾部提示条
     await page.waitForFunction(() => (
       document.querySelectorAll('#diffResultsContainer .diff-expand-btn').length >= 2
     ));
@@ -134,31 +145,31 @@ test('Diff 上下文扩展预览：双向扩展、按钮移动、扩尽消失与
     const row22 = state.rows.find(row => row.newLine === '22');
     assert.ok(row22, 'hunk 首个上下文行应带新文件行号 22');
     assert.equal(row22.text, ` ${hunkCtxLine}`);
-    // 每个 gap 提示条带双向按钮：顶部 gap down@1/up@21 + 尾部 gap down@29/up@50
-    assert.equal(state.buttons.length, 4, '顶部与尾部 gap 各渲染一组双向加号');
-    const downStarts = state.buttons.filter(btn => btn.dir === 'down').map(btn => btn.start).sort();
-    const upStarts = state.buttons.filter(btn => btn.dir === 'up').map(btn => btn.start).sort();
-    assert.deepEqual(downStarts, ['1', '29']);
-    assert.deepEqual(upStarts, ['21', '50']);
-    assert.equal(state.hints.filter(hint => hint.includes('21')).length, 1, '顶部提示应显示未显示 21 行');
-    assert.equal(state.hints.filter(hint => hint.includes('22')).length, 1, '尾部提示应显示未显示 22 行');
+    assert.equal(row22.oldLine, '22', '上下文行应同时带旧文件行号');
+    // 上方入口在 @@ 行行号位（up@22），下方入口在提示条（down@28）
+    assert.deepEqual(state.buttons.map(btn => `${btn.dir}@${btn.start}`).sort(), ['down@28', 'up@22']);
+    assert.equal(state.hints.filter(hint => hint.includes('21')).length, 1, '@@ 行应提示上方未显示 21 行');
+    assert.equal(state.hints.filter(hint => hint.includes('22')).length, 1, '提示条应提示下方未显示 22 行');
+    assert.match(hunkHeaderOf(state), /^@@ -22,7 \+22,7 @@$/, '初始 @@ 范围保持 git 原始值');
   });
 
-  await t.test('顶部向上扩展：每次 20 行，按钮移动到扩展后的行顶，耗尽后消失', async () => {
-    await clickExpand(page, FILE, 'up', '21');
+  await t.test('向上扩展：从改动区域顶部倒序加载 20 行，@@ 范围随实际显示更新', async () => {
+    await clickExpand(page, FILE, 'up', '22');
     await page.waitForFunction(() => (
       [...document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line-no.new')]
         .some(el => el.textContent === '21')
     ));
     let state = await readCardState(page, FILE);
     const line21 = state.rows.find(row => row.newLine === '21');
-    assert.ok(line21, '向上扩展后第 21 行应出现');
+    assert.ok(line21, '向上扩展后第 21 行应出现（紧贴改动区域顶部）');
     assert.equal(line21.text, ' line-21');
-    // 剩余 gap 为 [1,1]：提示条仍在，up 按钮 anchor 移动到 1
-    const upButton = state.buttons.find(btn => btn.dir === 'up');
-    assert.ok(upButton, '顶部剩余 1 行时 up 按钮仍存在');
-    assert.equal(upButton.start, '1');
-    await clickExpand(page, FILE, 'up', '1');
+    assert.equal(line21.oldLine, '21', '未变更行的新旧行号应一致');
+    assert.match(hunkHeaderOf(state), /^@@ -2,27 \+2,27 @@$/, '@@ 范围应更新为实际显示范围');
+    // 剩余 gap [1,1]：上方 ＋ 移动到新的显示顶部 2（下方提示条不受影响）
+    assert.deepEqual(state.buttons.filter(btn => btn.dir === 'up').map(btn => btn.start), ['2']);
+    assert.equal(state.hints.filter(hint => hint.includes('1 行')).length, 1, '剩余 1 行应提示');
+
+    await clickExpand(page, FILE, 'up', '2');
     await page.waitForFunction(() => (
       [...document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line-no.new')]
         .some(el => el.textContent === '1')
@@ -168,21 +179,25 @@ test('Diff 上下文扩展预览：双向扩展、按钮移动、扩尽消失与
     assert.ok(line1 && line1.text === ' line-1', '顶部 gap 耗尽后第 1 行应已显示');
     assert.equal(state.rows.filter(row => row.newLine && Number(row.newLine) <= 21).length, 21,
       '顶部 1..21 行应全部显示');
-    assert.equal(state.hints.filter(hint => hint.includes('21')).length, 0, '顶部提示条应随 gap 耗尽消失');
+    assert.match(hunkHeaderOf(state), /^@@ -1,28 \+1,28 @@$/, '顶部扩尽后 @@ 范围应覆盖到文件头');
+    assert.equal(state.buttons.filter(btn => btn.dir === 'up').length, 0, '顶部耗尽后 @@ 行 ＋ 应消失');
+    assert.equal(state.hints.filter(hint => hint.includes('21')).length, 0, '上方剩余提示应消失');
   });
 
-  await t.test('尾部向下扩展：按钮移动到扩展后的行尾，扩尽后消失', async () => {
-    await clickExpand(page, FILE, 'down', '29');
+  await t.test('向下扩展：从改动区域底部顺序加载，扩尽后提示条消失', async () => {
+    // 顶部 gap 已由上一子测试扩尽，此处专注下方 gap；结束时全文件显示、按钮清零
+    await clickExpand(page, FILE, 'down', '28');
     await page.waitForFunction(() => (
       [...document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line-no.new')]
         .some(el => el.textContent === '48')
     ));
     let state = await readCardState(page, FILE);
     assert.equal(state.rows.find(row => row.newLine === '29')?.text, ' line-29');
-    // 剩余 gap 为 [49,50]：down 按钮 anchor 移动到 49
-    const downButton = state.buttons.find(btn => btn.dir === 'down' && btn.start !== '29');
-    assert.equal(downButton?.start, '49');
-    await clickExpand(page, FILE, 'down', '49');
+    assert.equal(state.rows.find(row => row.newLine === '48')?.text, ' line-48');
+    // 剩余 gap [49,50]：down ＋ 移动到新的显示底部 48
+    assert.deepEqual(state.buttons.filter(btn => btn.dir === 'down').map(btn => btn.start), ['48']);
+    assert.match(hunkHeaderOf(state), /^@@ -1,48 \+1,48 @@$/, '下方扩展同样计入 @@ 范围（顶部已扩尽到行 1）');
+    await clickExpand(page, FILE, 'down', '48');
     await page.waitForFunction(() => (
       [...document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line-no.new')]
         .some(el => el.textContent === '50')
@@ -191,6 +206,7 @@ test('Diff 上下文扩展预览：双向扩展、按钮移动、扩尽消失与
     assert.equal(state.rows.find(row => row.newLine === '50')?.text, ' line-50');
     assert.equal(state.buttons.length, 0, '文件行全部显示后所有加号按钮应消失');
     assert.equal(state.hints.length, 0);
+    assert.match(hunkHeaderOf(state), /^@@ -1,50 \+1,50 @@$/, '全部显示后 @@ 范围覆盖整个文件');
   });
 
   await t.test('文件收起后扩展状态重置：重新展开回到初始 hunk 视图', async () => {
@@ -201,7 +217,9 @@ test('Diff 上下文扩展预览：双向扩展、按钮移动、扩尽消失与
       '重置后顶部扩展行不应再展示');
     assert.equal(state.rows.filter(row => row.newLine && Number(row.newLine) > 28).length, 0,
       '重置后尾部扩展行不应再展示');
-    assert.equal(state.buttons.length, 4, '重置后加号恢复初始状态（顶部/尾部各双向）');
+    assert.deepEqual(state.buttons.map(btn => `${btn.dir}@${btn.start}`).sort(), ['down@28', 'up@22'],
+      '重置后加号恢复初始状态');
+    assert.match(hunkHeaderOf(state), /^@@ -22,7 \+22,7 @@$/, '重置后 @@ 范围恢复 git 原始值');
   });
 
   await t.test('非标准 diff（无 @@ 头）回退纯文本渲染', async () => {

@@ -1214,7 +1214,7 @@ button:disabled {
   white-space: pre;
   padding: 0 16px 0 8px;
 }
-/* hunk 间未显示区域的提示条：两端加号分别向下/向上扩展 */
+/* hunk 下方未显示区域的提示条：向下加号 + 剩余行数（上方入口在 @@ 行行号位） */
 .diff-expand-row {
   display: flex;
   align-items: stretch;
@@ -1225,7 +1225,7 @@ button:disabled {
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 8px;
   padding: 2px 8px;
 }
@@ -1251,9 +1251,14 @@ button:disabled {
   opacity: 0.5;
   cursor: default;
 }
+/* @@ 行行号位上的向上扩展按钮：替换双行号单元格的位置 */
+.diff-expand-inline {
+  margin: 1px 4px;
+}
 .diff-expand-hint {
   font-size: 11px;
   color: var(--text-muted);
+  margin-left: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
