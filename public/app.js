@@ -2796,7 +2796,7 @@
       if (open && query) {
         // 转义正则元字符，仅借助 Unicode 正则保留忽略大小写后的准确原文偏移。
         const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
-        document.querySelectorAll('#diffResultsContainer .file-body .diff-line:not(.line-file):not(.line-hunk)')
+        document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line:not(.line-file):not(.line-hunk)')
           .forEach(line => {
             const text = line.textContent;
             // Diff 标头、块说明和行首的 +/-/空格标记不属于源码，避免出现伪匹配。
@@ -2835,8 +2835,8 @@
       diffFindState.index = (index + matches.length) % matches.length;
       const mark = matches[diffFindState.index];
       mark.classList.add('active');
-      const card = mark.closest('.file-diff-card');
-      const header = card.querySelector('.file-header');
+      const card = mark.closest('.diff-file-card');
+      const header = card.querySelector('.diff-file-header');
       setDiffFileExpanded(card, header, true);
       syncDiffFindControls();
       if (scroll) {
@@ -2877,11 +2877,11 @@
       toggle.focus({ preventScroll: true });
     }
 
-    /* 手风琴开关单个文件 Diff */
-    function toggleFileDiff(cardId) {
-      const card = document.getElementById(cardId);
+    /* 手风琴开关单个文件 Diff；差异视图与提交侧栏共用，靠 header 元素就近定位卡片 */
+    function toggleDiffFileCard(header) {
+      const card = header?.closest('.diff-file-card');
       if (card) {
-        setDiffFileExpanded(card, card.querySelector('.file-header'), !card.classList.contains('expanded'));
+        setDiffFileExpanded(card, header, !card.classList.contains('expanded'));
       }
     }
 
@@ -2906,10 +2906,10 @@
 
     /* 全部展开 / 全部收起控制 */
     function toggleAllDiffs(expand) {
-      const cards = document.querySelectorAll('.file-diff-card');
+      const cards = document.querySelectorAll('.diff-file-card');
       cards.forEach(card => {
         card.classList.toggle('expanded', expand);
-        card.querySelector('.file-header')?.setAttribute('aria-expanded', String(expand));
+        card.querySelector('.diff-file-header')?.setAttribute('aria-expanded', String(expand));
       });
     }
 
@@ -2960,6 +2960,53 @@
         || a.extension.localeCompare(b.extension, 'en')
         || a.file.filePath.localeCompare(b.file.filePath, 'zh-CN', { numeric: true }));
       return keyed.map(item => item.file);
+    }
+
+    /**
+     * 渲染统一的 Diff 文件卡片骨架，差异视图与提交侧栏共用同一结构与 class。
+     * 卡片只负责 header（箭头 + 状态徽标 + 路径 + 统计）与可折叠 body 容器；
+     * body 内容由调用方按场景传入（图片对比 / 二进制占位 / 文本 Diff）。
+     * @param {object} file - 差异文件对象（filePath/added/deleted/isBinary/isImage/diffChunk/status）
+     * @param {object} ctx - 渲染上下文
+     * @param {string} [ctx.cardId] - 卡片 DOM id（差异视图用于定位，可省略）
+     * @param {string} ctx.bodyHtml - 已渲染好的 body 内容 HTML
+     * @returns {string} 卡片 HTML
+     */
+    function renderDiffFileCard(file, ctx) {
+      // 增删行数不能判定文件是否新增或删除，统一走 getDiffFileStatus 读取 Diff 文件头
+      const status = getDiffFileStatus(file);
+      const statusClass = status === 'untracked' ? 'added' : status;
+      const statusTag = `<span class="file-status-badge status-${statusClass}">${status.toUpperCase()}</span>`;
+
+      let statTag = '';
+      if (file.isImage || isImageFilePath(file.filePath)) {
+        statTag = '<span class="binary-file-tag">图片文件</span>';
+      } else if (file.isBinary) {
+        statTag = '<span class="binary-file-tag">二进制文件</span>';
+      } else {
+        // 服务端数值字段统一收敛为数字后再进 HTML 插值，保证异常响应也不会注入标记
+        statTag = `<span><span class="add-count">+${Number(file.added) || 0}</span> <span class="del-count">-${Number(file.deleted) || 0}</span></span>`;
+      }
+
+      const filePath = escapeHtml(file.filePath || '');
+      const idAttr = ctx.cardId ? ` id="${escapeHtml(ctx.cardId)}"` : '';
+      return `
+        <div${idAttr} class="diff-file-card">
+          <div class="diff-file-header" data-action="toggle-diff-file" role="button" tabindex="0" aria-expanded="false">
+            <div class="diff-file-title">
+              <span class="diff-file-arrow">▶</span>
+              ${statusTag}
+              <span class="diff-file-path" title="${filePath}">${filePath}</span>
+            </div>
+            <div style="display: flex; gap: 12px; align-items: center; font-size: 12px;">
+              ${statTag}
+            </div>
+          </div>
+          <div class="diff-file-body">
+            ${ctx.bodyHtml}
+          </div>
+        </div>
+      `;
     }
 
     /* 渲染单个文件的差异卡片内容：若是图片则渲染左右对比，否则渲染代码 diff */
@@ -3169,7 +3216,6 @@
       const sortedDiffFiles = sortDiffFiles(files);
 
       const fileCardsHtml = sortedDiffFiles.map((f, idx) => {
-        const cardId = `diff-card-${idx}`;
         const bodyContent = renderFileBodyContent(
           f,
           sourceRef,
@@ -3177,38 +3223,7 @@
           currentRepo,
           imageWorktreePath
         );
-        const isImg = f.isImage || isImageFilePath(f.filePath);
-
-        const status = getDiffFileStatus(f);
-        const statusClass = status === 'untracked' ? 'added' : status;
-        const statusTag = `<span class="file-status-badge status-${statusClass}">${status.toUpperCase()}</span>`;
-
-        let statTag = '';
-        if (isImg) {
-          statTag = '<span class="binary-file-tag">图片文件</span>';
-        } else if (f.isBinary) {
-          statTag = '<span class="binary-file-tag">二进制文件</span>';
-        } else {
-          statTag = `<span><span class="add-count">+${f.added}</span> <span class="del-count">-${f.deleted}</span></span>`;
-        }
-
-        return `
-          <div id="${cardId}" class="file-diff-card">
-            <div class="file-header" data-action="toggle-file-diff" role="button" tabindex="0" aria-expanded="false">
-              <div class="file-title-left">
-                <span class="file-arrow">▶</span>
-                ${statusTag}
-                <span class="file-path" title="${escapeHtml(f.filePath)}">${escapeHtml(f.filePath)}</span>
-              </div>
-              <div style="display: flex; gap: 12px; align-items: center; font-size: 12px;">
-                ${statTag}
-              </div>
-            </div>
-            <div class="file-body">
-              ${bodyContent}
-            </div>
-          </div>
-        `;
+        return renderDiffFileCard(f, { cardId: `diff-card-${idx}`, bodyHtml: bodyContent });
       }).join('');
 
       const statBarHtml = `
@@ -3297,7 +3312,7 @@
         'diff-mode': (el) => selectDiffMode(el.dataset.mode),
         'open-diff-commits': () => openDiffCommitsDrawer(),
         'stash-act': (el) => stashActionWithConfirm(el.dataset.stashAction, '', el),
-        'toggle-file-diff': (el) => toggleFileDiff(el.closest('.file-diff-card').id),
+        'toggle-diff-file': (el) => toggleDiffFileCard(el),
         'toggle-all-diffs': (el) => toggleAllDiffs(el.dataset.expand === '1'),
         'diff-find-open': () => openDiffFind(),
         'diff-find-prev': () => selectDiffFindMatch(diffFindState.index - 1),
@@ -3308,11 +3323,11 @@
         diffFindState.query = event.target.value;
         updateDiffFind();
       });
-      container.querySelectorAll('[data-action="toggle-file-diff"]').forEach((header) => {
+      container.querySelectorAll('[data-action="toggle-diff-file"]').forEach((header) => {
         header.addEventListener('keydown', (event) => {
           if (event.key !== 'Enter' && event.key !== ' ') return;
           event.preventDefault();
-          toggleFileDiff(header.closest('.file-diff-card').id);
+          toggleDiffFileCard(header);
         });
       });
       // 图片加载失败时隐藏预览并显示占位说明（原内联 onerror 的等价迁移；
@@ -4389,7 +4404,8 @@
 
     /**
      * 渲染逐文件 Diff 小卡片：文件路径 + 行数统计 + 染色后的文本 Diff。
-     * 二进制/图片/空 diff 分别给中文占位文案，动态文本全部经过 escapeHtml。
+     * 卡片骨架与差异视图共用 renderDiffFileCard；二进制/图片/空 diff 的占位
+     * 文案暂时保留（图片对比能力在后续统一），动态文本全部经过 escapeHtml。
      */
     function renderCommitDiffSection(section, data) {
       const files = Array.isArray(data.files) ? data.files : [];
@@ -4398,10 +4414,6 @@
         return;
       }
       const filesHtml = files.map(f => {
-        const filePath = escapeHtml(f.filePath || '');
-        // 统计字段一律 Number 收敛后再插值，防止异常响应注入标记
-        const added = Number(f.added) || 0;
-        const deleted = Number(f.deleted) || 0;
         let bodyHtml;
         if (f.isBinary) {
           bodyHtml = '<div class="commit-diff-empty">二进制文件变更，不展示文本 Diff</div>';
@@ -4412,19 +4424,11 @@
         } else {
           bodyHtml = `<pre class="diff-pre"><code>${formatDiffLines(f.diffChunk)}</code></pre>`;
         }
-        return `
-          <div class="commit-diff-file-card">
-            <div class="commit-diff-file-header" data-action="toggle-commit-diff-file" role="button" tabindex="0" aria-expanded="false">
-              <span class="commit-diff-file-arrow" aria-hidden="true">▸</span>
-              <span class="commit-diff-file-path" title="${filePath}">${filePath}</span>
-              <span class="commit-detail-file-stats"><span class="add-count">+${added}</span> / <span class="del-count">-${deleted}</span></span>
-            </div>
-            <div class="commit-diff-file-body">${bodyHtml}</div>
-          </div>`;
+        return renderDiffFileCard(f, { bodyHtml });
       }).join('');
       section.innerHTML = filesHtml;
-      section.querySelectorAll('[data-action="toggle-commit-diff-file"]').forEach((header) => {
-        const toggle = () => toggleCommitDiffFile(header);
+      section.querySelectorAll('[data-action="toggle-diff-file"]').forEach((header) => {
+        const toggle = () => toggleDiffFileCard(header);
         header.addEventListener('click', (event) => {
           event.stopPropagation();
           toggle();
@@ -4436,15 +4440,6 @@
           toggle();
         });
       });
-    }
-
-    /**
-     * 切换单个文件的代码 Diff；文件卡片首次出现时保持收起，只展示路径和增删统计。
-     */
-    function toggleCommitDiffFile(header) {
-      const card = header?.closest('.commit-diff-file-card');
-      if (!card) return;
-      setDiffFileExpanded(card, header, !card.classList.contains('expanded'));
     }
 
     /**

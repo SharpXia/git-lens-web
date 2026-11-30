@@ -1002,7 +1002,8 @@ button:disabled {
   white-space: nowrap;
 }
 
-.file-diff-card {
+/* Diff 文件卡片（差异视图与提交侧栏共用，抽屉差异用 .commits-drawer 覆盖） */
+.diff-file-card {
   background: var(--code-bg);
   border: 1px solid var(--border);
   margin-bottom: 12px;
@@ -1011,13 +1012,13 @@ button:disabled {
   overflow: clip;
   transition: border-color 0.2s ease;
 }
-.file-diff-card:hover {
+.diff-file-card:hover {
   border-color: var(--border-strong);
 }
-.file-diff-card.expanded {
+.diff-file-card.expanded {
   border-color: var(--accent-border-soft);
 }
-.file-header {
+.diff-file-header {
   background: var(--code-elev-bg);
   padding: 10px 16px;
   display: flex;
@@ -1029,20 +1030,20 @@ button:disabled {
   transition: background 0.12s ease;
   gap: 12px;
 }
-.file-header:hover {
+.diff-file-header:hover {
   background: var(--card-alt);
 }
-.file-diff-card.expanded .file-header {
+.diff-file-card.expanded .diff-file-header {
   border-bottom-color: var(--border);
   position: sticky;
   top: var(--diff-toolbar-height, 0px);
   z-index: 10;
 }
-.file-header:focus-visible {
+.diff-file-header:focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: -2px;
 }
-.file-title-left {
+.diff-file-title {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1052,11 +1053,11 @@ button:disabled {
   font-family: var(--font-mono);
   min-width: 0;
 }
-.file-title-left > :not(.file-path),
-.file-header > :last-child {
+.diff-file-title > :not(.diff-file-path),
+.diff-file-header > :last-child {
   flex-shrink: 0;
 }
-.file-path {
+.diff-file-path {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1071,18 +1072,18 @@ button:disabled {
 .status-added { background: var(--success-soft); color: var(--success); border: 1px solid var(--success-border-soft); }
 .status-deleted { background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger-border-soft); }
 
-.file-arrow {
+.diff-file-arrow {
   color: var(--text-muted);
   font-size: 11px;
   transition: transform 0.2s ease;
 }
-.file-diff-card.expanded .file-arrow {
+.diff-file-card.expanded .diff-file-arrow {
   transform: rotate(90deg);
 }
-.file-body {
+.diff-file-body {
   display: none;
 }
-.file-diff-card.expanded .file-body {
+.diff-file-card.expanded .diff-file-body {
   display: block;
 }
 
@@ -1743,17 +1744,6 @@ button:disabled {
   font-family: var(--font-mono);
   font-size: 12px;
 }
-.commit-detail-file-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-}
-.commit-detail-file-stats {
-  flex-shrink: 0;
-}
 .commit-detail-loading {
   padding: 4px 0;
   color: var(--text-muted);
@@ -1793,61 +1783,29 @@ button:disabled {
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
-.commit-diff-file-card {
+/* 提交抽屉内的 Diff 文件卡片：结构与差异视图共用 .diff-file-card，
+   仅保留抽屉特有的紧凑间距、字号与吸顶偏移覆盖 */
+.commits-drawer .diff-file-card {
   margin-bottom: 8px;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  overflow: clip;
 }
-.commit-diff-file-header {
-  display: flex;
-  justify-content: space-between;
+.commits-drawer .diff-file-header {
   align-items: baseline;
-  gap: 8px;
-  margin-bottom: 0;
   padding: 8px;
   background: var(--code-bg);
   font-family: var(--font-mono);
   font-size: 12px;
-  cursor: pointer;
-  user-select: none;
+  gap: 8px;
 }
-.commit-diff-file-header:focus-visible {
-  outline: 1px solid var(--accent);
+.commits-drawer .diff-file-header:focus-visible {
   outline-offset: 2px;
 }
-.commit-diff-file-card.expanded .commit-diff-file-header {
-  margin-bottom: 6px;
-  position: sticky;
+.commits-drawer .diff-file-card.expanded .diff-file-header {
   /* 负偏移抵消滚动容器顶部内边距，吸顶标题贴住抽屉可视区上缘而非内容区边缘 */
   top: calc(-1 * var(--drawer-body-pad-top, 0px));
-  z-index: 10;
   box-shadow: 0 1px 0 var(--border);
 }
-.commit-diff-file-arrow {
-  flex: 0 0 auto;
-  width: 12px;
-  color: var(--text-muted);
-  transition: transform 150ms ease;
-}
-.commit-diff-file-card.expanded .commit-diff-file-arrow {
-  transform: rotate(90deg);
-}
-.commit-diff-file-body {
-  display: none;
+.commits-drawer .diff-file-body {
   padding: 0 8px 6px;
-}
-.commit-diff-file-card.expanded .commit-diff-file-body {
-  display: block;
-}
-.commit-diff-file-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
 }
 .commit-diff-empty {
   padding: 2px 0;

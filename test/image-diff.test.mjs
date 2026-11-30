@@ -99,8 +99,8 @@ async function renderComparison(page, fixture, options) {
 
 async function expectImages(page, responses, filePath, { widths, baseRevision, targetRevision, worktreePath = null }) {
   const images = await page.evaluate((filePath) => {
-    const card = [...document.querySelectorAll('#diffResultsContainer .file-diff-card')]
-      .find(element => element.querySelector('.file-path')?.textContent === filePath);
+    const card = [...document.querySelectorAll('#diffResultsContainer .diff-file-card')]
+      .find(element => element.querySelector('.diff-file-path')?.textContent === filePath);
     if (!card) throw new Error(`缺少图片差异卡片：${filePath}`);
     return [...card.querySelectorAll('.image-diff-preview-img')].map(image => ({
       url: image.src,
