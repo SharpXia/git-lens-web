@@ -197,6 +197,32 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
     return /\d{2}:\d{2}:\d{2}$/.test(text) && text !== '';
   }, 15000, { describe: '回到前台应触发一次静默补刷并更新时间戳' });
 
+  /* ---- 菜单 ⌘R 软刷新通道：主进程触发页面内静默刷新，不走整页重载 ----
+     模拟菜单动作的实际效果（accelerator → click → wc.send）：向应用页视图
+     发送软刷新通道，页面应走 runGlobalRefresh 保留列表并更新时间戳 */
+  await page.evaluate(() => {
+    document.getElementById('autoRefreshMeta').textContent = '';
+  });
+  await app.evaluate(({ webContents }) => {
+    for (const wc of webContents.getAllWebContents()) {
+      if (!wc.isDestroyed() && wc.getURL().includes('repo=')) wc.send('git-lens:trigger-soft-refresh');
+    }
+  });
+  await pollUntilAsync(
+    async () => /上次同步 \d{2}:\d{2}:\d{2}$/.test(await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '')),
+    15000,
+    { describe: '软刷新通道应触发一次静默全局刷新并更新时间戳' }
+  );
+  assert.equal(
+    await page.evaluate(() => document.getElementById('globalRefreshBar')?.dataset.visible),
+    '0',
+    '软刷新完成后胶囊应收起'
+  );
+  assert.ok(
+    await page.evaluate(() => document.querySelectorAll('#wtList .list-item').length > 0),
+    '软刷新不得清空总览列表'
+  );
+
   /* ---- 档位全局同步：一个标签页修改档位，其他标签页下拉与存储实时跟随 ---- */
   await pollUntilAsync(() => pageMr.evaluate(() => !!document.getElementById('globalAutoRefreshSelect')), 15000);
   await page.evaluate(() => {

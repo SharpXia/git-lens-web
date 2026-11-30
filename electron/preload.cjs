@@ -142,6 +142,26 @@ const gitLens = {
       ipcRenderer.removeListener('git-lens:auto-refresh-setting-changed', listener);
     };
   },
+
+  /**
+   * 订阅菜单 ⌘R 触发的软刷新（页面内静默全局刷新，非整页重载）。
+   * @param {() => void} callback - 触发回调
+   * @returns {() => void} 取消订阅函数
+   */
+  onTriggerSoftRefresh(callback) {
+    assertFunction(callback, 'onTriggerSoftRefresh');
+    const listener = () => {
+      try {
+        callback();
+      } catch {
+        // 页面回调异常不应影响 IPC 链路，也不暴露到主进程
+      }
+    };
+    ipcRenderer.on('git-lens:trigger-soft-refresh', listener);
+    return () => {
+      ipcRenderer.removeListener('git-lens:trigger-soft-refresh', listener);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('gitLens', Object.freeze(gitLens));

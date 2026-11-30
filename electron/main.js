@@ -2001,7 +2001,10 @@ function buildApplicationMenu() {
     {
       label: '视图',
       submenu: [
-        { label: '刷新', accelerator: 'CmdOrCtrl+R', click: withTabTarget((wc) => wc.reload()) },
+        // ⌘R 走页面内静默全局刷新（与「全量刷新」按钮同路径：保留列表与滚动
+        // 位置，顶部胶囊提示进度），不再整页重载把用户拽回列表头；
+        // ⇧⌘R 保留整页强制刷新兜底（页面异常/需要硬加载时使用）
+        { label: '刷新', accelerator: 'CmdOrCtrl+R', click: withTabTarget((wc) => wc.send('git-lens:trigger-soft-refresh')) },
         { label: '强制刷新', accelerator: 'Shift+CmdOrCtrl+R', click: withTabTarget((wc) => wc.reloadIgnoringCache()) },
         { type: 'separator' },
         { label: '返回', accelerator: 'CmdOrCtrl+[', click: withTabTarget((wc) => wc.goBack()) },

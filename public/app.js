@@ -8286,6 +8286,16 @@
       window.gitLens.onServiceState(handleServiceState);
     }
 
+    // 菜单 ⌘R 软刷新：与「全量刷新」按钮同路径（保留列表与滚动位置、顶部胶囊
+    // 提示），不再整页重载把用户拽回列表头；⇧⌘R 强制刷新仍走整页 reload。
+    // 页面脚本未就绪时按键会被丢弃，再按一次即可
+    if (isDesktop && typeof window.gitLens?.onTriggerSoftRefresh === 'function') {
+      window.gitLens.onTriggerSoftRefresh(() => {
+        if (currentRepo) runGlobalRefresh();
+        else loadProjects();
+      });
+    }
+
     loadProjects();
     // 回到顶部逻辑
     function scrollToTop() {
