@@ -3020,6 +3020,19 @@
           ? `${rawFileUrl}&revision=WORKTREE&worktreePath=${encodeURIComponent(worktreePath)}`
           : `${rawFileUrl}&revision=${encodeURIComponent(targetRef)}`;
 
+        // 新增/删除文件的缺失一侧不发必然 404 的图片请求，直接渲染占位
+        const fileStatus = getDiffFileStatus(file);
+        const hasBase = fileStatus !== 'added' && fileStatus !== 'untracked';
+        const hasTarget = fileStatus !== 'deleted';
+        const baseImgHtml = hasBase
+          ? `<img class="image-diff-preview-img" src="${baseImgUrl}" alt="原图 (若新增则无)">
+             <span class="image-diff-empty" style="display: none;">（旧版本中无此图片 / 已新增）</span>`
+          : '<span class="image-diff-empty">（旧版本中无此图片 / 已新增）</span>';
+        const targetImgHtml = hasTarget
+          ? `<img class="image-diff-preview-img" src="${targetImgUrl}" alt="新图 (若删除则无)">
+             <span class="image-diff-empty" style="display: none;">（当前版本中无此图片 / 已删除）</span>`
+          : '<span class="image-diff-empty">（当前版本中无此图片 / 已删除）</span>';
+
         return `
           <div class="image-diff-container">
             <div class="image-diff-box">
@@ -3027,8 +3040,7 @@
                 <span>◀ 基准旧图 (Base / HEAD)</span>
               </div>
               <div class="image-diff-preview-wrapper">
-                <img class="image-diff-preview-img" src="${baseImgUrl}" alt="原图 (若新增则无)">
-                <span class="image-diff-empty" style="display: none;">（旧版本中无此图片 / 已新增）</span>
+                ${baseImgHtml}
               </div>
             </div>
 
@@ -3037,8 +3049,7 @@
                 <span>▶ 对比新图 (Target / 当前)</span>
               </div>
               <div class="image-diff-preview-wrapper">
-                <img class="image-diff-preview-img" src="${targetImgUrl}" alt="新图 (若删除则无)">
-                <span class="image-diff-empty" style="display: none;">（当前版本中无此图片 / 已删除）</span>
+                ${targetImgHtml}
               </div>
             </div>
           </div>
@@ -4404,8 +4415,8 @@
 
     /**
      * 渲染逐文件 Diff 小卡片：文件路径 + 行数统计 + 染色后的文本 Diff。
-     * 卡片骨架与差异视图共用 renderDiffFileCard；二进制/图片/空 diff 的占位
-     * 文案暂时保留（图片对比能力在后续统一），动态文本全部经过 escapeHtml。
+     * 卡片骨架与 body 渲染均与差异视图共用（renderDiffFileCard/renderFileBodyContent），
+     * 图片变更同样得到左右对比预览；空 diff 与二进制占位由共享 body 分发器统一处理。
      */
     function renderCommitDiffSection(section, data) {
       const files = Array.isArray(data.files) ? data.files : [];
@@ -4413,17 +4424,14 @@
         section.innerHTML = '<div class="commit-diff-empty">无文本差异</div>';
         return;
       }
+      // 图片/文本的版本读取与差异视图同源：基准取第一父（与 getCommitDiff 的
+      // diff 区间语义一致，根提交无父时自然 404 走“旧版本中无此图片”占位），
+      // 目标取提交自身；git show 在 worktree 内执行，与仓库对象库同源
+      const commitRepoPath = data.worktreePath || commitsDrawerState.worktreePath;
+      const sourceRev = `${data.sha}^1`;
+      const targetRev = data.sha;
       const filesHtml = files.map(f => {
-        let bodyHtml;
-        if (f.isBinary) {
-          bodyHtml = '<div class="commit-diff-empty">二进制文件变更，不展示文本 Diff</div>';
-        } else if (f.isImage) {
-          bodyHtml = '<div class="commit-diff-empty">图片文件变更，不展示文本 Diff</div>';
-        } else if (!f.diffChunk) {
-          bodyHtml = '<div class="commit-diff-empty">无文本差异</div>';
-        } else {
-          bodyHtml = `<pre class="diff-pre"><code>${formatDiffLines(f.diffChunk)}</code></pre>`;
-        }
+        const bodyHtml = renderFileBodyContent(f, sourceRev, targetRev, commitRepoPath, null);
         return renderDiffFileCard(f, { bodyHtml });
       }).join('');
       section.innerHTML = filesHtml;

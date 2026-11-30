@@ -98,30 +98,45 @@ async function renderComparison(page, fixture, options) {
 }
 
 async function expectImages(page, responses, filePath, { widths, baseRevision, targetRevision, worktreePath = null }) {
-  const images = await page.evaluate((filePath) => {
+  const sides = await page.evaluate((filePath) => {
     const card = [...document.querySelectorAll('#diffResultsContainer .diff-file-card')]
       .find(element => element.querySelector('.diff-file-path')?.textContent === filePath);
     if (!card) throw new Error(`缺少图片差异卡片：${filePath}`);
-    return [...card.querySelectorAll('.image-diff-preview-img')].map(image => ({
-      url: image.src,
-      width: image.naturalWidth,
-      imageDisplay: getComputedStyle(image).display,
-      placeholderDisplay: getComputedStyle(image.nextElementSibling).display,
-    }));
+    return [...card.querySelectorAll('.image-diff-box')].map(box => {
+      const img = box.querySelector('.image-diff-preview-img');
+      const placeholder = box.querySelector('.image-diff-empty');
+      return {
+        hasImage: !!img,
+        width: img ? img.naturalWidth : 0,
+        url: img ? img.src : null,
+        imageDisplay: img ? getComputedStyle(img).display : 'none',
+        placeholderDisplay: placeholder ? getComputedStyle(placeholder).display : 'none',
+      };
+    });
   }, filePath);
-  assert.equal(images.length, 2, `${filePath} 应包含左右两张图片`);
-  assert.deepEqual(images.map(image => image.width), widths, `${filePath} 应显示对应版本的图片宽度`);
-  for (const [index, image] of images.entries()) {
-    const url = new URL(image.url);
+  assert.equal(sides.length, 2, `${filePath} 应保留左右两个对比框`);
+  assert.deepEqual(sides.map(side => side.width), widths, `${filePath} 应显示对应版本的图片宽度`);
+  for (const [index, side] of sides.entries()) {
+    if (widths[index] === 0) {
+      // 缺失一侧（新增/删除）：不发必然 404 的图片请求，直接渲染占位
+      assert.equal(side.hasImage, false, `${filePath} 第 ${index + 1} 侧不应渲染图片元素`);
+      assert.notEqual(side.placeholderDisplay, 'none', `${filePath} 第 ${index + 1} 侧应显示占位说明`);
+      const attempted = responses.map(item => new URL(item.url))
+        .some(url => url.searchParams.get('filePath') === filePath
+          && url.searchParams.get('revision') === (index === 0 ? baseRevision : targetRevision));
+      assert.ok(!attempted, `${filePath} 缺失一侧不应发起版本读取请求`);
+      continue;
+    }
+    const url = new URL(side.url);
     assert.equal(url.pathname, '/api/raw-file');
     assert.equal(url.searchParams.get('filePath'), filePath, '图片路径编码应保持完整');
     assert.equal(url.searchParams.get('revision'), index === 0 ? baseRevision : targetRevision);
     assert.equal(url.searchParams.get('worktreePath'), index === 1 ? worktreePath : null);
-    const response = responses.findLast(item => item.url === image.url);
+    const response = responses.findLast(item => item.url === side.url);
     assert.ok(response, `${filePath} 第 ${index + 1} 侧应经过真实图片接口`);
-    assert.equal(response.status, widths[index] === 0 ? 404 : 200);
-    assert.equal(image.imageDisplay, widths[index] === 0 ? 'none' : 'block');
-    assert.equal(image.placeholderDisplay, widths[index] === 0 ? 'block' : 'none');
+    assert.equal(response.status, 200);
+    assert.notEqual(side.imageDisplay, 'none');
+    assert.equal(side.placeholderDisplay, 'none');
   }
 }
 
@@ -215,4 +230,123 @@ test('图片差异：实际页面按比较模式加载旧图、新图以及新�
       }
     });
   }
+});
+
+test('提交侧栏图片差异：与差异视图同源渲染增删改', { timeout: 120000 }, async (t) => {
+  const root = await fs.realpath(await fs.mkdtemp('/tmp/git-lens-commit-image-diff-'));
+  let instance;
+  let browser;
+  t.after(async () => {
+    await browser?.close();
+    await instance?.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const fixture = await createFixture(root);
+  instance = createGitLensServer({ configDir: path.join(root, 'config'), port: 0, staticRoot });
+  const { port } = await instance.ready;
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage();
+  const responses = [];
+  page.on('response', response => {
+    if (new URL(response.url()).pathname === '/api/raw-file') {
+      responses.push({ url: response.url(), status: response.status() });
+    }
+  });
+  await page.goto(`http://127.0.0.1:${port}/`);
+  await page.waitForLoadState('networkidle');
+
+  // 直接驱动提交 Diff 渲染器：抽屉交互链路由桌面 E2E 覆盖，这里聚焦与差异视图的渲染同源性
+  async function renderCommitSection(sha) {
+    await page.evaluate(async ({ worktree, sha }) => {
+      document.getElementById('commitDiffSection')?.remove();
+      const response = await fetch(`/api/commit-diff?${new URLSearchParams({ worktree, sha })}`);
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(`提交 Diff 接口失败：${JSON.stringify(data)}`);
+      const section = document.createElement('div');
+      section.id = 'commitDiffSection';
+      document.body.appendChild(section);
+      renderCommitDiffSection(section, data);
+    }, { worktree: fixture.target, sha });
+    await page.waitForFunction(() => {
+      const images = [...document.querySelectorAll('#commitDiffSection .image-diff-preview-img')];
+      return images.length > 0 && images.every(image => image.complete);
+    });
+  }
+
+  /** 收集单文件卡片两侧的图片/占位状态；缺失一侧不渲染 <img>，只渲染占位。 */
+  async function readCommitImageSides(filePath) {
+    return page.evaluate((filePath) => {
+      const card = [...document.querySelectorAll('#commitDiffSection .diff-file-card')]
+        .find(element => element.querySelector('.diff-file-path')?.textContent === filePath);
+      if (!card) throw new Error(`缺少提交 Diff 卡片：${filePath}`);
+      return [...card.querySelectorAll('.image-diff-box')].map(box => {
+        const img = box.querySelector('.image-diff-preview-img');
+        const placeholder = box.querySelector('.image-diff-empty');
+        return {
+          hasImage: !!img,
+          width: img ? img.naturalWidth : 0,
+          url: img ? img.src : null,
+          placeholderVisible: !!placeholder && getComputedStyle(placeholder).display !== 'none',
+        };
+      });
+    }, filePath);
+  }
+
+  /** 汇总已发出的 raw-file 请求为 "filePath@revision" 列表，用于断言不应发生的读取。 */
+  function requestedFileRevisions() {
+    return responses.map(item => {
+      const url = new URL(item.url);
+      return `${url.searchParams.get('filePath')}@${url.searchParams.get('revision')}`;
+    });
+  }
+
+  const commitSha = fixture.targetHead;
+  const parentRev = `${commitSha}^1`;
+
+  await t.test('普通提交：修改/新增/删除分别得到第一父旧图、单侧占位', async () => {
+    await renderCommitSection(commitSha);
+    // 修改：左右两图 = 第一父版本(11) 与 提交自身(23)，不读工作区
+    const modified = await readCommitImageSides('修改 图片.svg');
+    assert.equal(modified.length, 2);
+    assert.deepEqual(modified.map(side => side.width), [11, 23]);
+    for (const [index, side] of modified.entries()) {
+      const url = new URL(side.url);
+      assert.equal(url.pathname, '/api/raw-file');
+      assert.equal(url.searchParams.get('revision'), index === 0 ? parentRev : commitSha);
+      assert.equal(url.searchParams.get('worktreePath'), null, '提交 Diff 不读工作区磁盘');
+      const response = responses.findLast(item => item.url === side.url);
+      assert.equal(response?.status, 200);
+      assert.equal(side.placeholderVisible, false);
+    }
+    // 新增：缺失的旧图不发请求，直接渲染占位
+    const added = await readCommitImageSides('已提交新增.svg');
+    assert.equal(added[0].hasImage, false);
+    assert.equal(added[0].placeholderVisible, true);
+    assert.equal(added[1].width, 61);
+    assert.equal(new URL(added[1].url).searchParams.get('revision'), commitSha);
+    assert.ok(!requestedFileRevisions().includes(`已提交新增.svg@${parentRev}`), '新增图片不应请求旧版本');
+    // 删除：保留第一父旧图，新图侧占位
+    const deleted = await readCommitImageSides('提交删除.svg');
+    assert.equal(deleted[0].width, 19);
+    assert.equal(deleted[0].placeholderVisible, false);
+    assert.equal(deleted[1].hasImage, false);
+    assert.equal(deleted[1].placeholderVisible, true);
+  });
+
+  await t.test('根提交：全部按新增处理，旧图侧全部占位且不发请求', async () => {
+    await renderCommitSection(fixture.baseHead);
+    for (const [filePath, width] of [
+      ['修改 图片.svg', 11],
+      ['工作区删除.svg', 13],
+      ['提交删除.svg', 19],
+    ]) {
+      const sides = await readCommitImageSides(filePath);
+      assert.equal(sides.length, 2, `${filePath} 应保留左右两个对比框`);
+      assert.equal(sides[0].hasImage, false);
+      assert.equal(sides[0].placeholderVisible, true);
+      assert.equal(sides[1].width, width);
+    }
+    const rootRev = `${fixture.baseHead}^1`;
+    assert.ok(!requestedFileRevisions().some(entry => entry.endsWith(`@${rootRev}`)), '根提交不存在父版本，不应发起任何旧图请求');
+  });
 });
