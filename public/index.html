@@ -22,6 +22,11 @@
   </div>
   <!-- 桌面模式「服务已停止」静默提示条（非阻断，不遮蔽页面内容） -->
   <div id="serviceStoppedBar" class="service-stopped-bar" style="display:none" role="status"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="vertical-align:-1px"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 本地服务已停止</div>
+  <!-- 全局刷新提示胶囊：手动「全量刷新」执行期间展示的轻量全局 loading（非阻断不遮内容）；
+       自动刷新无感知，不经过本胶囊 -->
+  <div id="globalRefreshBar" class="global-refresh-bar" data-visible="0" role="status" aria-live="polite">
+    <span class="global-refresh-spinner" aria-hidden="true"></span>正在刷新仓库数据…
+  </div>
 
   <header>
     <div class="header-left">
@@ -93,6 +98,20 @@
 
     <input id="searchInput" type="search" placeholder="搜索分支或 Worktree..." autocomplete="off" aria-label="搜索分支或 Worktree">
     <button id="refreshBtn" class="btn-outline">全量刷新</button>
+    <!-- 全局自动刷新：到点静默刷新当前仓库全部可刷新内容（含 fetch 远端）；
+         档位沿用旧「远端自动刷新」的 localStorage 键，旧用户已选档位无缝升级 -->
+    <div class="project-autofetch-group">
+      <label for="globalAutoRefreshSelect" class="picker-label"><span>自动刷新</span></label>
+      <select id="globalAutoRefreshSelect" class="picker-select" aria-label="全局自动刷新频率">
+        <option value="off">从不</option>
+        <option value="30s">每 30 秒</option>
+        <option value="1m">每 1 分钟</option>
+        <option value="5m">每 5 分钟</option>
+        <option value="10m">每 10 分钟</option>
+        <option value="1h">每 1 小时</option>
+      </select>
+      <span id="autoRefreshMeta" class="autofetch-meta" title="最近一次成功同步时间"></span>
+    </div>
     <button id="scanDirectoryBtn" class="btn-outline" type="button" data-action="open-scan-modal">扫描目录</button>
   </div>
 
@@ -252,15 +271,6 @@
       <div id="remoteTargetInfo" class="remote-target-info"></div>
       <button id="switchBranchBtn" class="btn-outline" type="button" data-action="open-switch-branch" title="把目标工作区切换到本地分支，或检出远端分支">切换 / 检出分支</button>
       <button id="remoteFetchBtn" class="btn-outline" type="button" data-action="remote-fetch" title="git fetch --prune --all，同步远端分支清单">刷新远端 (fetch)</button>
-      <div class="remote-autofetch-group">
-        <label for="remoteAutoFetchSelect" class="picker-label"><span>自动刷新</span></label>
-        <select id="remoteAutoFetchSelect" class="picker-select" aria-label="自动刷新频率">
-          <option value="off">从不</option>
-          <option value="30s">每 30 秒</option>
-          <option value="10m">每 10 分钟</option>
-          <option value="1h">每 1 小时</option>
-        </select>
-      </div>
     </div>
 
     <!-- 合并进行中面板：冲突清单 + 快捷处理 + 完成合并入口（由 merge-state 接口驱动） -->

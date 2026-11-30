@@ -2153,6 +2153,59 @@ button:disabled {
   gap: 7px;
 }
 
+/* ---- 全局刷新：顶部提示胶囊（手动「全量刷新」期间的全局 loading）。
+     不遮内容不拦点击；与 service-stopped-bar 同位不同色，z-index 1500
+     高于弹层(1150)低于服务状态覆盖层(2000)。自动刷新无感知不经过本胶囊 ---- */
+.global-refresh-bar {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-10px);
+  z-index: 1500;
+  padding: 6px 16px;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--card-elev);
+  border: 1px solid var(--accent-border-soft);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-float);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.global-refresh-bar[data-visible="1"] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+.global-refresh-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: service-spin 0.9s linear infinite;
+}
+
+/* ---- 全局自动刷新设置（project-bar 内）：label + 档位下拉 + 上次同步时间戳 ---- */
+.project-autofetch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.project-autofetch-group .picker-label span { font-size: 12px; color: var(--text-muted); }
+.project-autofetch-group .picker-select { min-width: 104px; }
+.autofetch-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+/* 时间戳未产生前（:empty）不占位，避免刷新前顶栏出现空洞 */
+.autofetch-meta:empty { display: none; }
+
 /* ===== 远端分支管理 Tab ===== */
 .remote-toolbar {
   display: flex;
@@ -2425,20 +2478,6 @@ button:disabled {
   background: var(--danger-soft);
   border-color: var(--danger);
 }
-.remote-autofetch-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: nowrap;
-  white-space: nowrap;
-  flex-shrink: 0;
-  /* 自动刷新是设置项而非动作：用分隔线与左侧动作按钮在视觉上分组 */
-  padding-left: 14px;
-  border-left: 1px solid var(--border);
-  margin-left: 4px;
-}
-.remote-autofetch-group .picker-label span { font-size: 12px; color: var(--text-muted); }
-.remote-autofetch-group .picker-select { min-width: 110px; }
 .wt-name-badge {
   background: var(--accent-soft);
   color: var(--accent-hover);

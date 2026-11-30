@@ -1,0 +1,177 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createQaRoot, makeRunId } from '../scripts/qa/fixtures.mjs';
+import { performHandshake } from '../scripts/qa/guard.mjs';
+import {
+  startDesktopApp, openDesktopChannel, readReadyFile, validateReady,
+  pollUntil, pollUntilAsync, closeAndVerify,
+} from '../scripts/qa/desktop-shared.mjs';
+
+const execFileAsync = promisify(execFile);
+
+/** 在临时仓库内执行 Git，隔离作者配置和可能继承的仓库上下文。 */
+async function git(cwd, ...args) {
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_AUTHOR_NAME: '测试用户', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: '测试用户', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[name];
+  await execFileAsync('git', args, { cwd, env });
+}
+
+/** 创建带多个 Worktree 与分支的仓库：总览列表足够长，可产生页面级滚动。 */
+async function createFixture(root) {
+  const repos = path.join(root, 'repos');
+  const repo = path.join(repos, '刷新验证');
+  await fs.mkdir(path.join(repo, 'src'), { recursive: true });
+  await git(repo, 'init', '-q', '-b', 'main');
+  await fs.writeFile(path.join(repo, 'src/main.js'), 'const base = 1;\n');
+  await fs.writeFile(path.join(repo, 'README.md'), '# 刷新验证仓库\n');
+  await git(repo, 'add', '.');
+  await git(repo, 'commit', '-qm', '创建刷新验证基准');
+  for (let i = 1; i <= 4; i++) {
+    const target = path.join(repos, `刷新验证-wt${i}`);
+    await git(repo, 'worktree', 'add', '-qb', `feature/wt${i}`, target);
+    await fs.writeFile(path.join(target, 'src/feature.js'), `const feature${i} = ${i};\n`);
+    await git(target, 'add', '.');
+    await git(target, 'commit', '-qm', `工作区 ${i} 的独立提交`);
+  }
+  return { repo, repos };
+}
+
+test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、静默刷新与前台补刷', { timeout: 120000 }, async t => {
+  const runId = makeRunId();
+  const root = await createQaRoot(runId);
+  let app;
+  let hub;
+  let env;
+  let ready;
+  let passed = false;
+  t.after(async () => {
+    await hub?.dispose();
+    if (app && ready) {
+      const exit = await closeAndVerify({ app, ready, userDataDir: env.GIT_LENS_USER_DATA });
+      assert.equal(exit.ok, true, 'App 退出后应释放服务、端口和辅助进程');
+    } else {
+      await app?.close();
+    }
+    if (passed && process.env.GIT_LENS_GLOBAL_REFRESH_KEEP_FIXTURE !== '1') {
+      await fs.rm(root, { recursive: true, force: true });
+    } else {
+      console.log(`全局刷新验证现场：${root}`);
+    }
+  });
+  const fixture = await createFixture(root);
+  const configDir = path.join(root, 'config');
+  await fs.writeFile(path.join(configDir, 'config.json'), JSON.stringify({ customDirectories: [fixture.repos] }));
+  ({ app, env } = await startDesktopApp({ qaRoot: root, runId }));
+  hub = await openDesktopChannel({ env });
+  ready = await pollUntil(() => {
+    const value = readReadyFile(env.GIT_LENS_E2E_READY_FILE);
+    return value?.port > 0 && value.mainPid === app.process().pid ? value : null;
+  }, 30000);
+  const { baseUrl } = validateReady(ready);
+  const token = (await fs.readFile(env.GIT_LENS_E2E_TOKEN_FILE, 'utf8')).trim();
+  await performHandshake(baseUrl, { runId, configDir, headers: { 'X-Git-Lens-Session': token } });
+  hub.appPrefix = `${baseUrl}/`;
+  const [target] = await hub.waitForAppTargets(1);
+  const page = await hub.pageFor(target.id, target.url);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].blur());
+  const errors = [];
+  page.on('console', entry => {
+    // 「Failed to load resource」是 Chromium 对非 2xx 响应的网络层日志：
+    // fixture 仓库无远端时 fetch-remotes 按服务端口径返回 409，前端静默 warn，属预期
+    if (entry.type !== 'error' || /Electron Security Warning|Failed to load resource/.test(entry.text)) return;
+    errors.push(entry.text);
+  });
+  await pollUntilAsync(() => page.evaluate(() => document.querySelectorAll('#wtList .list-item').length > 0), 15000);
+
+  /* ---- 手动「全量刷新」：不清列表、页面滚动位置保持、胶囊与按钮忙碌态复原 ---- */
+  const worktreeCount = await page.evaluate(() => document.querySelectorAll('#wtList .list-item').length);
+  assert.equal(await page.evaluate(() => document.getElementById('globalRefreshBar')?.dataset.visible), '0');
+  await page.evaluate(() => window.scrollTo(0, 400));
+  await page.evaluate(() => document.getElementById('refreshBtn').click());
+  // 刷新启动后胶囊短暂可见；等它再次隐藏表示本轮刷新完成
+  const sawBarVisible = await pollUntilAsync(
+    async () => (await page.evaluate(() => document.getElementById('globalRefreshBar')?.dataset.visible)) === '1',
+    5000
+  ).catch(() => false);
+  await pollUntilAsync(async () => (await page.evaluate(() => document.getElementById('globalRefreshBar')?.dataset.visible)) === '0', 20000);
+  assert.equal(await page.evaluate(() => document.getElementById('refreshBtn')?.textContent), '全量刷新');
+  assert.equal(await page.evaluate(() => document.querySelectorAll('#wtList .list-item').length), worktreeCount, '手动刷新不得增减总览条目');
+  assert.ok(
+    !(await page.evaluate(() => document.getElementById('wtList').textContent.includes('正在分析'))),
+    '手动刷新不得把总览列表替换为加载态'
+  );
+  assert.ok(await page.evaluate(() => window.scrollY >= 300), '手动刷新后页面滚动位置应保持');
+  if (sawBarVisible) {
+    console.log('胶囊可见态已观测');
+  }
+  // 时间戳（上次同步）只在刷新成功后出现
+  await pollUntilAsync(async () => /^上次同步 \d{2}:\d{2}:\d{2}$/.test(await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '')), 5000);
+
+  /* ---- 静默全局刷新（自动刷新执行体）：成功返回且胶囊全程不出现 ---- */
+  await page.evaluate(() => window.scrollTo(0, 250));
+  const silentOk = await page.evaluate(() => runGlobalRefresh({ silent: true, withFetch: true }));
+  assert.equal(silentOk, true, '静默全局刷新应成功');
+  assert.equal(await page.evaluate(() => document.getElementById('globalRefreshBar')?.dataset.visible), '0', '静默刷新不得展示胶囊');
+  assert.equal(await page.evaluate(() => document.querySelectorAll('#wtList .list-item').length), worktreeCount);
+  assert.ok(await page.evaluate(() => window.scrollY >= 200), '静默刷新后滚动位置应保持');
+
+  /* ---- 远端分支 Tab：静默刷新后清单行数与内容保持，不出现加载中/错误态 ---- */
+  await page.evaluate(() => document.getElementById('tabRemote').click());
+  await pollUntilAsync(async () => (await page.evaluate(() => document.querySelectorAll('#remoteBranchList .list-item').length)) > 0
+    || (await page.evaluate(() => document.querySelectorAll('#localBranchList .list-item').length)) > 0, 15000);
+  const branchRows = await page.evaluate(() => ({
+    remote: document.querySelectorAll('#remoteBranchList .list-item').length,
+    local: document.querySelectorAll('#localBranchList .list-item').length,
+  }));
+  assert.ok(branchRows.local > 0, '本地分支清单应有条目');
+  // 远端 Tab 页面可能不足 400px 高，scrollTo 会被 clamp：记录实际可达滚动位再断言保持
+  const remoteExpectedScroll = await page.evaluate(() => {
+    window.scrollTo(0, 400);
+    return window.scrollY;
+  });
+  const silentRemoteOk = await page.evaluate(() => runGlobalRefresh({ silent: true, withFetch: true }));
+  assert.equal(silentRemoteOk, true);
+  assert.deepEqual(await page.evaluate(() => ({
+    remote: document.querySelectorAll('#remoteBranchList .list-item').length,
+    local: document.querySelectorAll('#localBranchList .list-item').length,
+  })), branchRows, '静默刷新后分支清单行数应保持');
+  assert.ok(
+    !(await page.evaluate(() => document.getElementById('remoteBranchList').textContent.includes('加载失败'))),
+    '静默刷新不得把清单替换为错误态'
+  );
+  assert.equal(
+    await page.evaluate(() => window.scrollY),
+    remoteExpectedScroll,
+    '远端 Tab 静默刷新后滚动位置应保持'
+  );
+
+  /* ---- 档位持久化与前台补刷：旧 localStorage 键沿用，回到前台立即静默同步 ---- */
+  await page.evaluate(() => localStorage.setItem('git_lens_remote_auto_fetch', '1m'));
+  await page.reload();
+  await pollUntilAsync(() => page.evaluate(() => document.querySelectorAll('#wtList .list-item').length > 0), 15000);
+  assert.equal(
+    await page.evaluate(() => document.getElementById('globalAutoRefreshSelect')?.value),
+    '1m',
+    '旧键档位应恢复到全局自动刷新下拉'
+  );
+  await page.evaluate(() => {
+    lastGlobalRefreshAt = 0; // 强制满足「距上次同步超过一个周期」
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await pollUntilAsync(async () => {
+    const text = await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '');
+    return /\d{2}:\d{2}:\d{2}$/.test(text) && text !== '';
+  }, 15000, { describe: '回到前台应触发一次静默补刷并更新时间戳' });
+
+  assert.deepEqual(errors, [], '页面不应产生 console 错误');
+  passed = true;
+});

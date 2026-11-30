@@ -474,11 +474,17 @@
     };
     let switchBranchPicker = null; // 切换分支弹层的可搜索选择器
 
-    // 自动刷新远端：频率档位与 localStorage 键；定时器在远端 Tab 激活时静默 fetch
+    // 全局自动刷新：频率档位与 localStorage 键；定时器静默刷新当前仓库全部可刷新内容
+    // （含 fetch 远端）。localStorage 键沿用旧「远端自动刷新」键，旧用户的已选档位
+    // 无缝升级为全局刷新语义（旧档位 30s/10m/1h 全部兼容，另补充 1m/5m 两档）
     const REMOTE_AUTO_FETCH_STORAGE_KEY = 'git_lens_remote_auto_fetch';
-    const REMOTE_AUTO_FETCH_INTERVALS = { '30s': 30 * 1000, '10m': 10 * 60 * 1000, '1h': 60 * 60 * 1000 };
-    let remoteAutoFetchTimer = null;
-    let remoteAutoFetching = false;
+    const GLOBAL_AUTO_REFRESH_INTERVALS = {
+      '30s': 30 * 1000,
+      '1m': 60 * 1000,
+      '5m': 5 * 60 * 1000,
+      '10m': 10 * 60 * 1000,
+      '1h': 60 * 60 * 1000
+    };
 
     // 合并前的新鲜度阈值：距上次 fetch 超过该时长时提示先刷新
     const REMOTE_FETCH_STALE_MS = 10 * 60 * 1000;
@@ -1659,6 +1665,33 @@
         localStorage.setItem(SCAN_SETUP_PROMPTED_KEY, '1');
         openScanDirectoryModal(true);
       }
+    }
+
+    /**
+     * 轻量刷新仓库扫描列表：只更新下拉数据与触发器文案，供全局刷新使用。
+     * 与 loadProjects 的区别是不重置当前仓库、不重新分析、不触碰任何列表 DOM，
+     * 因此刷新过程中用户正在浏览的总览/MR/分支列表保持原位原状。
+     * 当前仓库已从扫描结果消失时保留现有视图（getCurrentRepoIdentity 有路径兜底），
+     * 交给用户自行切换，避免刷新动作把人从正在看的仓库上踢走。
+     * @returns {Promise<void>} 失败时抛错，由调用方统一汇总提示
+     */
+    async function refreshRepoList() {
+      const res = await fetch('/api/projects');
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '读取仓库列表失败');
+      allRepos = data.repos || [];
+      const sel = document.getElementById('repoSelect');
+      sel.innerHTML = '';
+      allRepos.forEach(r => {
+        const opt = document.createElement('option');
+        opt.value = r.path;
+        opt.textContent = `[${r.group}] ${r.name}`;
+        sel.appendChild(opt);
+      });
+      if (currentRepo && allRepos.some(r => r.path === currentRepo)) sel.value = currentRepo;
+      updateRepoTriggerText();
+      renderRepoDropdownList();
+      updateDocumentIdentity();
     }
 
     async function inspectRepo(repoPath) {
@@ -5139,14 +5172,19 @@
       refreshMergeRequests();
     }
 
-    /* 拉取 MR 列表（按当前筛选）并重渲染列表与计数徽章；带请求序列防竞态 */
-    async function refreshMergeRequests() {
+    /* 拉取 MR 列表（按当前筛选）并重渲染列表与计数徽章；带请求序列防竞态。
+       silent 模式（全局刷新用）：渲染前后保留滚动位置，失败不写错误态、
+       抛错交由全局刷新统一汇总，用户正在浏览的列表保持原位 */
+    async function refreshMergeRequests(options = {}) {
+      const { silent = false } = options;
       if (!currentRepo) {
         mergeRequestsCache = [];
         renderMrList();
         return;
       }
       const seq = ++mrListReqSeq;
+      const container = document.getElementById('mrList');
+      const prevScrollTop = silent && container ? container.scrollTop : 0;
       try {
         const params = new URLSearchParams({ repoPath: currentRepo });
         if (mrStatusFilter !== 'all') params.set('status', mrStatusFilter);
@@ -5156,8 +5194,10 @@
         if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`);
         mergeRequestsCache = data.mergeRequests || [];
         renderMrList();
+        if (silent && container) container.scrollTop = prevScrollTop;
       } catch (err) {
         if (seq !== mrListReqSeq) return;
+        if (silent) throw err;
         document.getElementById('mrList').innerHTML =
           `<div class="loading" style="color: var(--danger);">MR 列表加载失败：${escapeHtml(toDisplayErrorMessage(err, '无法连接本地服务'))}</div>`;
       }
@@ -5760,8 +5800,11 @@
       refreshMergeState();
     }
 
-    /* 拉取远端分支清单并渲染（请求序列防竞态：仅最后一次响应上屏） */
-    async function refreshRemoteBranches() {
+    /* 拉取远端分支清单并渲染（请求序列防竞态：仅最后一次响应上屏）。
+       silent 模式（全局刷新用）：不加 is-loading 降透明度标记、渲染前后保留滚动
+       位置、失败不写错误态而是抛错交由全局刷新统一汇总，列表保持原位原状 */
+    async function refreshRemoteBranches(options = {}) {
+      const { silent = false } = options;
       const container = document.getElementById('remoteBranchList');
       if (!currentRepo) {
         container.innerHTML = '<div class="loading">请先选择仓库</div>';
@@ -5769,7 +5812,8 @@
         return;
       }
       const seq = ++remoteState.branchesReqSeq;
-      container.classList.add('is-loading');
+      if (!silent) container.classList.add('is-loading');
+      const prevScrollTop = silent ? container.scrollTop : 0;
       try {
         const res = await fetch(`/api/remote-branches?path=${encodeURIComponent(currentRepo)}`);
         const data = await res.json();
@@ -5778,17 +5822,20 @@
         remoteState.branches = data.branches || [];
         remoteState.lastFetchAt = data.lastFetchAt || null;
         renderRemoteBranchList();
+        if (silent) container.scrollTop = prevScrollTop;
       } catch (err) {
         if (seq !== remoteState.branchesReqSeq) return;
+        if (silent) throw err;
         container.innerHTML = `<div class="loading" style="color: var(--danger);">远端分支加载失败：${escapeHtml(toDisplayErrorMessage(err, '无法连接本地服务'))}</div>`;
       } finally {
         // 已被更新的请求接管时不摘除标记，由接管方管理
-        if (seq === remoteState.branchesReqSeq) container.classList.remove('is-loading');
+        if (seq === remoteState.branchesReqSeq && !silent) container.classList.remove('is-loading');
       }
     }
 
-    /* 拉取本地分支清单并渲染（请求序列防竞态：仅最后一次响应上屏） */
-    async function refreshLocalBranches() {
+    /* 拉取本地分支清单并渲染（请求序列防竞态：仅最后一次响应上屏）。silent 语义同 refreshRemoteBranches */
+    async function refreshLocalBranches(options = {}) {
+      const { silent = false } = options;
       const container = document.getElementById('localBranchList');
       if (!currentRepo) {
         container.innerHTML = '<div class="loading">请先选择仓库</div>';
@@ -5796,7 +5843,8 @@
         return;
       }
       const seq = ++remoteState.localBranchesReqSeq;
-      container.classList.add('is-loading');
+      if (!silent) container.classList.add('is-loading');
+      const prevScrollTop = silent ? container.scrollTop : 0;
       try {
         const res = await fetch(`/api/local-branches?path=${encodeURIComponent(currentRepo)}`);
         const data = await res.json();
@@ -5804,11 +5852,13 @@
         if (!data.ok) throw new Error(data.error || '读取本地分支失败');
         remoteState.localBranches = data.branches || [];
         renderLocalBranchList();
+        if (silent) container.scrollTop = prevScrollTop;
       } catch (err) {
         if (seq !== remoteState.localBranchesReqSeq) return;
+        if (silent) throw err;
         container.innerHTML = `<div class="loading" style="color: var(--danger);">本地分支加载失败：${escapeHtml(toDisplayErrorMessage(err, '无法连接本地服务'))}</div>`;
       } finally {
-        if (seq === remoteState.localBranchesReqSeq) container.classList.remove('is-loading');
+        if (seq === remoteState.localBranchesReqSeq && !silent) container.classList.remove('is-loading');
       }
     }
 
@@ -6490,52 +6540,154 @@
       }
     }
 
-    /* 自动刷新远端：按所选频率链式排队；远端 Tab 激活且选中仓库时静默 fetch 并重拉清单。
-       Tab 未激活时跳过本 tick（不 fetch 但保持队列），保证切回 Tab 后的下一个周期恢复工作 */
-    function scheduleRemoteAutoFetch() {
-      if (remoteAutoFetchTimer) {
-        clearTimeout(remoteAutoFetchTimer);
-        remoteAutoFetchTimer = null;
+    /* ================= 全局刷新（手动静默全局刷新 + 全局自动刷新） ================= */
+
+    // 全局刷新互斥锁：手动与自动共用同一执行体，避免并发拉取时差异合并互相覆盖；
+    // lastGlobalRefreshAt 记录最近一次成功同步时间，供回到前台补刷与「上次同步」展示使用
+    let globalRefreshing = false;
+    let globalAutoRefreshTimer = null;
+    let lastGlobalRefreshAt = 0;
+
+    /**
+     * 顶部胶囊提示的显隐控制。pointer-events:none 不拦截任何点击，
+     * 仅作为手动「全量刷新」执行期间的轻量全局 loading 反馈。
+     * @param {boolean} visible - 是否可见
+     */
+    function setGlobalRefreshBar(visible) {
+      const bar = document.getElementById('globalRefreshBar');
+      if (bar) bar.dataset.visible = visible ? '1' : '0';
+    }
+
+    /**
+     * 记录最近一次成功同步时间并更新「上次同步」灰字展示；
+     * 自动刷新对用户无感知，该时间戳是用户确认自动刷新在工作的唯一线索。
+     */
+    function markGlobalRefreshDone() {
+      lastGlobalRefreshAt = Date.now();
+      const meta = document.getElementById('autoRefreshMeta');
+      if (!meta) return;
+      const t = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      meta.textContent = `上次同步 ${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`;
+    }
+
+    /**
+     * 静默 fetch 全部远端（仅自动刷新使用）：git 层失败（网络/凭据/超时）不提示，
+     * 结果由紧随其后的清单拉取体现；网络层失败同样静默，由下次 tick 修正。
+     */
+    async function fetchRemotesSilently() {
+      try {
+        const res = await fetch('/api/fetch-remotes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repoPath: currentRepo })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          console.warn('自动刷新 fetch 远端失败:', String(data.output || data.error || '未知原因').split('\n').pop());
+        }
+      } catch (err) {
+        console.warn('自动刷新 fetch 远端网络失败:', err && err.message);
+      }
+    }
+
+    /**
+     * 全局刷新当前仓库的全部可刷新内容：仓库扫描列表、Worktree/分支总览（差异快照
+     * 合并，只替换变化的条目）、MR 列表、远端/本地分支清单、合并状态与打开中的
+     * MR 详情抽屉。总览列表全程不重建、各清单保留滚动位置，用户停留的阅读位置不动。
+     * 手动触发展示顶部胶囊提示并置忙按钮；自动触发全程静默（无感知、失败不打扰）。
+     * @param {{silent?: boolean, withFetch?: boolean}} options
+     *   silent 为真时不显示 loading 胶囊且失败只汇总不提示；withFetch 为真时先执行
+     *   git fetch --prune --all 同步远端（自动刷新语义），手动刷新只重读本地状态
+     * @returns {Promise<boolean>} 是否全部内容刷新成功
+     */
+    async function runGlobalRefresh({ silent = false, withFetch = false } = {}) {
+      if (!currentRepo || globalRefreshing) return false;
+      globalRefreshing = true;
+      const btn = document.getElementById('refreshBtn');
+      if (!silent) {
+        if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+        setGlobalRefreshBar(true);
+      }
+      const failedParts = [];
+      // 各路刷新独立容错：单一路径失败不阻断其余内容，最后统一汇总
+      const track = (label, promise) => promise.catch(err => {
+        failedParts.push(label);
+        console.warn(`全局刷新 ${label} 失败:`, err && err.message);
+      });
+      try {
+        if (withFetch) await fetchRemotesSilently();
+        await Promise.all([
+          track('仓库列表', refreshRepoList()),
+          track('仓库状态', refreshRepoItems()),
+          track('MR 列表', refreshMergeRequests({ silent: true })),
+          track('远端分支', refreshRemoteBranches({ silent: true })),
+          track('本地分支', refreshLocalBranches({ silent: true })),
+          track('合并状态', refreshMergeState()),
+          // MR 详情抽屉开着时静默重拉（refreshMode 保留滚动位置），抽屉内容不落后
+          ...(mrDrawerState.isOpen ? [track('MR 详情', refreshMergeRequestDetail())] : [])
+        ]);
+        if (failedParts.length > 0) {
+          // 静默（自动刷新）路径失败不打扰用户，由下次 tick 或手动刷新修正；
+          // 服务已知中断时不重复提示（DEF-006：恢复遮罩/提示条已承担告知职责）
+          if (!silent && !serviceKnownDown) showToast(`部分内容刷新失败：${failedParts.join('、')}`);
+          return false;
+        }
+        markGlobalRefreshDone();
+        return true;
+      } finally {
+        globalRefreshing = false;
+        if (!silent) {
+          setGlobalRefreshBar(false);
+          if (btn) { btn.disabled = false; btn.textContent = '全量刷新'; }
+        }
+      }
+    }
+
+    /* 全局自动刷新：按所选频率链式排队；到点静默刷新当前仓库全部可刷新内容
+       （含 fetch 远端）。页面不可见或服务已知中断时跳过本 tick（不请求但保持队列），
+       回到前台后由 visibilitychange 补刷或下一个周期恢复工作 */
+    function scheduleGlobalAutoRefresh() {
+      if (globalAutoRefreshTimer) {
+        clearTimeout(globalAutoRefreshTimer);
+        globalAutoRefreshTimer = null;
       }
       const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
-      const interval = REMOTE_AUTO_FETCH_INTERVALS[mode];
+      const interval = GLOBAL_AUTO_REFRESH_INTERVALS[mode];
       if (!interval) return;
-      remoteAutoFetchTimer = setTimeout(async () => {
-        remoteAutoFetchTimer = null;
-        if (activeTab === 'remote' && currentRepo && !remoteAutoFetching && !document.hidden) {
-          remoteAutoFetching = true;
-          try {
-            const res = await fetch('/api/fetch-remotes', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ repoPath: currentRepo })
-            });
-            const data = await res.json();
-            if (data.ok) {
-              refreshRemoteBranches();
-            }
-          } catch {
-            // 网络层失败保持静默：自动刷新不打断用户，状态由手动刷新或下次 tick 修正
-          } finally {
-            remoteAutoFetching = false;
-          }
+      globalAutoRefreshTimer = setTimeout(async () => {
+        globalAutoRefreshTimer = null;
+        if (currentRepo && !document.hidden && !serviceKnownDown) {
+          await runGlobalRefresh({ silent: true, withFetch: true });
         }
-        scheduleRemoteAutoFetch();
+        scheduleGlobalAutoRefresh();
       }, interval);
     }
 
-    /* 读取自动刷新档位（初始化下拉与恢复持久化值） */
-    function initRemoteAutoFetchControl() {
-      const select = document.getElementById('remoteAutoFetchSelect');
+    /* 读取全局自动刷新档位（初始化下拉与恢复持久化值；旧键值无缝沿用） */
+    function initGlobalAutoRefreshControl() {
+      const select = document.getElementById('globalAutoRefreshSelect');
       if (!select) return;
       const saved = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY);
-      select.value = REMOTE_AUTO_FETCH_INTERVALS[saved] ? saved : 'off';
+      select.value = GLOBAL_AUTO_REFRESH_INTERVALS[saved] ? saved : 'off';
       select.addEventListener('change', () => {
         localStorage.setItem(REMOTE_AUTO_FETCH_STORAGE_KEY, select.value);
-        scheduleRemoteAutoFetch();
+        scheduleGlobalAutoRefresh();
       });
-      scheduleRemoteAutoFetch();
+      scheduleGlobalAutoRefresh();
     }
+
+    // 页面回到前台时若距上次成功同步已超过一个周期，立即补一次静默刷新，
+    // 避免长时间后台（tick 全部被跳过）后看到陈旧数据
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || !currentRepo || serviceKnownDown || globalRefreshing) return;
+      const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
+      const interval = GLOBAL_AUTO_REFRESH_INTERVALS[mode];
+      if (!interval) return;
+      if (Date.now() - lastGlobalRefreshAt >= interval) {
+        runGlobalRefresh({ silent: true, withFetch: true });
+      }
+    });
 
     /* 合并前的新鲜度检查：距上次 fetch 超过阈值（或从未 fetch）时给出三选项——
        先刷新再合并（主按钮）/ 用当前快照直接合并（第三按钮）/ 取消合并。
@@ -7723,8 +7875,11 @@
       if (e.target.id === 'editWorktreeModal') closeEditWorktreeModal();
     });
     document.addEventListener('DOMContentLoaded', setupCommitsDrawerScrollGuard);
+    // 「全量刷新」走全局静默刷新：不清列表、保留滚动位置，顶部胶囊提示进度；
+    // 尚未选中仓库（如列表加载失败）时退回完整加载链路恢复错误态重试入口
     document.getElementById('refreshBtn').addEventListener('click', () => {
-      loadProjects();
+      if (currentRepo) runGlobalRefresh();
+      else loadProjects();
     });
     document.getElementById('searchInput').addEventListener('input', (e) => {
       searchKeyword = e.target.value;
@@ -7875,7 +8030,7 @@
       conflictEditorHighlight.scrollTop = conflictEditorTextarea.scrollTop;
       conflictEditorHighlight.scrollLeft = conflictEditorTextarea.scrollLeft;
     });
-    initRemoteAutoFetchControl();
+    initGlobalAutoRefreshControl();
 
     /* 创建 Worktree 弹层：分支变化重算默认目录/名称；目录/名称被手动修改后不再自动覆盖 */
     document.getElementById('createWtExistingSelect').addEventListener('change', updateCreateWtDefaults);
