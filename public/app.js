@@ -2905,24 +2905,6 @@
     }
 
     /**
-     * 计算区间 [from, to] 中尚未显示的段（减去已扩展区间）。
-     * @returns {Array<{start: number, end: number}>} 剩余段列表
-     */
-    function remainingInGap(from, to, ranges) {
-      if (from > to) return [];
-      const remaining = [];
-      let cursor = from;
-      for (const [s, e] of ranges) {
-        if (e < cursor || s > to) continue;
-        if (s > cursor) remaining.push({ start: cursor, end: s - 1 });
-        cursor = Math.max(cursor, e + 1);
-        if (cursor > to) break;
-      }
-      if (cursor <= to) remaining.push({ start: cursor, end: to });
-      return remaining;
-    }
-
-    /**
      * 渲染 [from, to] 中已扩展显示的行：普通上下文样式 + 双行号。
      * 未变更区 old 行号 = new 行号 + delta（本侧 hunk 的偏移），越界（≤0）不显示。
      */
@@ -2950,13 +2932,20 @@
       return parts.join('');
     }
 
+    /* 方向扩展 icon：箭头指向扩展方向，无箭头一端的横杠表示扩展起点边界
+       （从该边界向箭头方向展开内容） */
+    const DIFF_EXPAND_ICON_UP = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V5"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>';
+    const DIFF_EXPAND_ICON_DOWN = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v10"/><path d="m7 15 5 5 5-5"/><path d="M5 4h14"/></svg>';
+
     /**
      * 渲染 hunk 的 @@ 头行：位于该 hunk 已显示块的最上面行位置（上方剩余
-     * 未显示区域的下边界），＋ 按钮放在行号位置、剩余行数并入行尾；
-     * 范围段按实际已显示行数更新（向上/向下扩展都是未变更行，old/new 各占
-     * 一行，纯新增 hunk 的 old 侧不参与扩展计数）。
+     * 未显示区域的下边界），向上扩展按钮放在行号位置；剩余行数提示默认并入
+     * 行尾，但同一剩余段已被上一 hunk 的下方提示条承载时不再重复显示
+     * （hintVisible=false，按钮与 icon 仍可用）。范围段按实际已显示行数更新
+     * （向上/向下扩展都是未变更行，old/new 各占一行，纯新增 hunk 的 old 侧
+     * 不参与扩展计数）。
      */
-    function renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, state, stateKey) {
+    function renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, hintVisible, stateKey) {
       const oldExists = hunk.oldStart >= 1;
       const upCountOld = oldExists ? Math.min(upCount, hunk.oldStart - 1) : 0;
       const downCountOld = oldExists ? downCount : 0;
@@ -2966,14 +2955,15 @@
       const newCount = hunk.newLines + upCount + downCount;
       // 保留原 @@ 行在范围段之后的函数上下文后缀
       const suffix = hunk.text.replace(/^@@ [^@]* @@/, '');
-      // data-start 语义 = 当前显示顶部行号，点击后向上扩展其上方 20 行
+      // data-start 语义 = 当前显示顶部行号，点击后向上倒序扩展其上方 20 行
       const anchor = hunk.newStart - upCount;
       const expandBtn = upRemaining > 0
         ? `<button type="button" class="diff-expand-btn diff-expand-inline" data-action="diff-expand"`
           + ` data-key="${escapeHtml(stateKey)}" data-dir="up" data-start="${anchor}"`
-          + ` title="从改动区域顶部向上扩展显示 ${DIFF_EXPAND_STEP} 行">＋</button>`
+          + ` title="从改动区域顶部向上扩展显示 ${DIFF_EXPAND_STEP} 行"`
+          + ` aria-label="向上扩展显示 ${DIFF_EXPAND_STEP} 行">${DIFF_EXPAND_ICON_UP}</button>`
         : '';
-      const hint = upRemaining > 0
+      const hint = upRemaining > 0 && hintVisible
         ? `<span class="diff-expand-hint">⋯ 未显示 ${upRemaining} 行</span>`
         : '';
       return `<span class="diff-line line-hunk">`
@@ -2982,28 +2972,32 @@
     }
 
     /**
-     * 渲染 hunk 下方剩余未显示区域的提示条：已扩展行由 renderExpandedRows
-     * 贴着 hunk 底部输出，本行只承载向下扩展的 ＋（改动区域下方向下顺序加载）
-     * 与剩余行数提示，扩尽后整行不再输出。
+     * 渲染 hunk 下方剩余未显示区域的提示条：向下扩展按钮与上方对称地放在
+     * 行号位置（icon 箭头向下、横杠在顶部表示从显示块底边向下展开），
+     * 剩余行数提示随后；扩尽后整行不再输出。
+     * @param {number} hiddenCount - 中间剩余未显示行数
+     * @param {string} stateKey - 扩展状态键（按钮回传定位）
+     * @param {number} bottomAnchor - 当前显示块最后一行行号（data-start）
      */
-    function renderTailExpandRow(from, to, state, stateKey, bottomAnchor) {
-      const remaining = remainingInGap(from, to, state.ranges);
-      if (!remaining.length) return '';
-      const hiddenCount = remaining.reduce((sum, seg) => sum + seg.end - seg.start + 1, 0);
+    function renderTailExpandRow(hiddenCount, stateKey, bottomAnchor) {
+      const expandBtn = `<button type="button" class="diff-expand-btn diff-expand-inline" data-action="diff-expand"`
+        + ` data-key="${escapeHtml(stateKey)}" data-dir="down" data-start="${bottomAnchor}"`
+        + ` title="向下扩展显示 ${DIFF_EXPAND_STEP} 行"`
+        + ` aria-label="向下扩展显示 ${DIFF_EXPAND_STEP} 行">${DIFF_EXPAND_ICON_DOWN}</button>`;
       return `<span class="diff-expand-row">`
-        + `<span class="diff-line-gutter"><span class="diff-line-no old"></span><span class="diff-line-no new"></span></span>`
-        + `<span class="diff-expand-area">`
-        + `<button type="button" class="diff-expand-btn" data-action="diff-expand" data-key="${escapeHtml(stateKey)}"`
-        + ` data-dir="down" data-start="${bottomAnchor}" title="向下扩展显示 ${DIFF_EXPAND_STEP} 行">＋</button>`
-        + `<span class="diff-expand-hint">⋯ 未显示 ${hiddenCount} 行</span>`
-        + `</span></span>`;
+        + `<span class="diff-line-gutter">${expandBtn}</span>`
+        + `<span class="diff-expand-area"><span class="diff-expand-hint">⋯ 未显示 ${hiddenCount} 行</span></span>`
+        + `</span>`;
     }
 
     /**
-     * 结构化 Diff 渲染主体：文件头 meta 行 → 按 hunk 顺序输出。每个 hunk 的
-     * 上方未显示区域由 @@ 行承载（行号位放 ＋、行尾提示剩余行数），下方未显示
-     * 区域由独立提示条承载（仅向下 ＋）；已扩展的行按普通上下文样式补出。
-     * 首次渲染时异步探明目标版本总行数（meta），到达后重渲染补出尾部按钮。
+     * 结构化 Diff 渲染主体：diff --git/index/---/+++ 文件头不渲染（路径已在
+     * 卡片标题展示），按 hunk 顺序输出显示块。每个块 = @@ 行（行号位放向上
+     * ＋、行尾提示上方剩余）→ 贴块顶的已扩展行 → hunk 内容 → 贴块底的已扩展
+     * 行 → 中间剩余提示条（行号位放向下 ＋）。每个代码变动块既有向上也有向下
+     * 扩展入口，剩余段扩尽后对应按钮消失。同一中间剩余段由下方提示条承载，
+     * 下一块的 @@ 行不再重复行数提示。首次渲染时异步探明目标版本总行数
+     * （meta），到达后重渲染补出尾部按钮。
      * @param {object} parsed - parseDiffChunk 的解析结果
      * @param {string} stateKey - 扩展状态键
      * @param {object} contentSource - 行内容读取方式 {repoPath, filePath, revision, worktreePath}
@@ -3027,8 +3021,7 @@
       // 删除文件的目标版本不存在（无行空间），行号 gutter 保留但不提供扩展
       const isDeleted = parsed.hunks.every(h => h.newLines === 0);
 
-      // 按 diffChunk 顺序分组：开头的文件头 meta 行 + 逐 hunk 行组
-      const metaHead = [];
+      // 按 diffChunk 顺序分组：文件头 meta 行（不渲染）+ 逐 hunk 行组
       const hunkRowGroups = [];
       let current = null;
       for (const row of parsed.rows) {
@@ -3037,14 +3030,16 @@
           hunkRowGroups.push(current);
         } else if (current) {
           current.push(row);
-        } else {
-          metaHead.push(row);
         }
       }
 
       const total = state.totalLines;
-      const out = metaHead.map(diffRowHtml);
-      let cursor = 1; // 尚未输出到的下一个新文件行号
+      const out = [];
+      // 上一显示块渲染到的最后一行新文件行号（0 = 文件头）与其下方贴边扩展行数
+      let prevBlockEnd = 0;
+      let prevDownCount = 0;
+      // 上一块下方剩余是否已由提示条承载（决定本块 @@ 行是否重复行数提示）
+      let prevHadTailHint = false;
       for (let i = 0; i < parsed.hunks.length; i += 1) {
         const hunk = parsed.hunks[i];
         if (hunk.newLines <= 0) {
@@ -3054,36 +3049,49 @@
         }
         const hunkTop = hunk.newStart;
         const hunkBottom = hunk.newStart + hunk.newLines - 1;
-        // 上/下两侧贴着 hunk 的连续已扩展行数（决定 @@ 范围更新）
-        const upCount = contiguousExpandedCount(state.ranges, hunkTop - 1, 'up');
+        // 上方 gap（与上一块的下方 gap 是同一段）：贴本块顶的连续扩展行数，
+        // 中间剩余 = gap 总长 - 贴两端扩展（prevDownCount 为贴上一块部分）
+        const upGapLen = hunkTop - prevBlockEnd - 1;
+        const upCount = Math.min(contiguousExpandedCount(state.ranges, hunkTop - 1, 'up'), upGapLen);
+        const upRemaining = Math.max(0, upGapLen - upCount - prevDownCount);
+
         // 下方 gap 终点：下一个占新行号的 hunk 之前；无则到文件尾（total 未探明时暂无边界）
         let downGapEnd = null;
+        let nextTop = null;
         for (let j = i + 1; j < parsed.hunks.length; j += 1) {
           if (parsed.hunks[j].newLines > 0) {
             downGapEnd = parsed.hunks[j].newStart - 1;
+            nextTop = parsed.hunks[j].newStart;
             break;
           }
         }
         const downGapEndResolved = downGapEnd ?? (total ?? hunkBottom);
-        const downCount = contiguousExpandedCount(state.ranges, hunkBottom + 1, 'down');
+        const downGapLen = downGapEndResolved - hunkBottom;
+        // 贴下一块顶的连续扩展行数先行认领，贴本块底的扩展用余量裁剪，
+        // 两侧扩展相遇填满 gap 时不重复计数
+        const nextUpCount = nextTop != null
+          ? Math.min(contiguousExpandedCount(state.ranges, nextTop - 1, 'up'), downGapLen)
+          : 0;
+        const downCount = Math.min(
+          contiguousExpandedCount(state.ranges, hunkBottom + 1, 'down'),
+          Math.max(0, downGapLen - nextUpCount)
+        );
+        const downRemaining = Math.max(0, downGapLen - downCount - nextUpCount);
 
-        // 上方 gap：@@ 行承载剩余行数与 ＋，位于已显示块的最上面行位置
-        // （贴剩余段下边界）；向上扩展的行插入 @@ 行之下，扩展后 @@ 行随
-        // 显示块顶部上移。下方提示条同理贴在已显示内容的最后一行之下。
-        const upGapEnd = hunkTop - 1;
-        const upRemaining = remainingInGap(cursor, upGapEnd, state.ranges)
-          .reduce((sum, seg) => sum + seg.end - seg.start + 1, 0);
-        out.push(renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, state, stateKey));
-        out.push(renderExpandedRows(cursor, upGapEnd, state, hunk));
+        out.push(renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, !prevHadTailHint, stateKey));
+        // 贴块顶的 up 扩展行插入 @@ 行之下（@@ 行随显示块顶部上移）
+        out.push(renderExpandedRows(hunkTop - upCount, hunkTop - 1, state, hunk));
         out.push(...hunkRowGroups[i].filter(row => row.type !== 'hunk').map(diffRowHtml));
-        cursor = hunkBottom + 1;
-
-        // 下方 gap：已扩展行贴 hunk 底部补出，剩余由提示条承载（仅向下扩展）
-        if (cursor <= downGapEndResolved) {
-          out.push(renderExpandedRows(cursor, downGapEndResolved, state, hunk));
-          out.push(renderTailExpandRow(cursor, downGapEndResolved, state, stateKey, hunkBottom + downCount));
+        // 贴块底的 down 扩展行，中间剩余由提示条承载（贴显示块最后一行之下）
+        if (downCount > 0) {
+          out.push(renderExpandedRows(hunkBottom + 1, hunkBottom + downCount, state, hunk));
         }
-        cursor = downGapEndResolved + 1;
+        if (downRemaining > 0) {
+          out.push(renderTailExpandRow(downRemaining, stateKey, hunkBottom + downCount));
+        }
+        prevBlockEnd = hunkBottom + downCount;
+        prevDownCount = downCount;
+        prevHadTailHint = downRemaining > 0;
       }
 
       // 首次渲染时异步探明总行数；失败（超大/二进制/缺失）永久放弃扩展
