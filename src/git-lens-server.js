@@ -24,6 +24,7 @@ import {
   getWorktreeDiff,
   getUncommittedDiff,
   getFileContentBuffer,
+  getFileLines,
   getMimeType,
   getWorktreeCommits,
   getWorktreeAheadBehind,
@@ -1209,6 +1210,34 @@ export function createGitLensServer(options) {
           'Cache-Control': 'no-cache'
         });
         return res.end(buffer);
+      }
+
+      // 8.6 API: 按行读取指定版本或工作区的文本文件内容（Diff 上下文扩展预览）。
+      // meta=1 时只返回 totalLines（供前端判断是否存在可扩展的未显示行）；
+      // count 默认 20、上限 500，与前端 DIFF_EXPAND_STEP/上限保持一致。
+      // 路径越界防护由 getFileLines 内的 getFileContentBuffer 承担，与 raw-file 同级。
+      if (pathname === '/api/file-lines' && req.method === 'GET') {
+        const repoPath = parsed.query.repoPath;
+        const revision = parsed.query.revision || 'HEAD';
+        const filePath = parsed.query.filePath;
+        const worktreePath = parsed.query.worktreePath || null;
+        if (!filePath) {
+          return sendJson(res, 400, { ok: false, error: '缺少 filePath 参数' });
+        }
+        const metaOnly = parsed.query.meta === '1';
+        const start = parsed.query.start ? parseInt(parsed.query.start, 10) : 1;
+        const count = parsed.query.count ? parseInt(parsed.query.count, 10) : 20;
+        try {
+          const result = await getFileLines(repoPath, revision, filePath, {
+            start,
+            count: metaOnly ? undefined : Math.min(count, 500),
+            worktreePath
+          });
+          return sendJson(res, 200, { ok: true, filePath, revision, ...result });
+        } catch (err) {
+          const status = err.statusCode || 500;
+          return sendJson(res, status, { ok: false, error: err.message });
+        }
       }
 
       // 9. API: Worktree Prune

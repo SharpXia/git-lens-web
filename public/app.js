@@ -425,6 +425,21 @@
     let diffToolbarResizeObserver = null;
     const diffFindState = { open: false, query: '', matches: [], index: -1 };
 
+    /* §Diff 上下文扩展预览：hunk 间未显示区域的按需展开（每次 +20 行） */
+    const DIFF_EXPAND_STEP = 20;      // 每次点击扩增的行数
+    const DIFF_EXPAND_MAX_COUNT = 500; // 与 /api/file-lines 的 count 上限保持一致
+    /**
+     * 扩展状态表：key = `${scene}::${revisionBase}::${filePath}`。
+     * 值结构：
+     * - ranges: [[start,end]] 已通过加号扩展显示的行区间（新文件行号，1-based 闭区间）
+     * - totalLines: 目标版本总行数；null 表示尚未探明（meta 请求进行中/失败）
+     * - unexpandable: 内容读取被拒（超大/二进制/404）时置 true，渲染时不再出加号
+     * - linesCache: Map<start, string[]> 已拉取的行片段，按请求起点缓存
+     * - contentSource: {repoPath, filePath, revision, worktreePath} 行内容读取方式
+     * - renderArgs: 重渲染 body 所需的原始入参（file/sourceRef/targetRef/...）
+     */
+    const diffExpandState = new Map();
+
     // 本地 Merge Request 状态
     let mrStatusFilter = 'all';  // MR 面板状态筛选：all | open | merged | rejected | canceled
     let mergeRequestsCache = []; // 最近一次成功拉取的 MR 列表
@@ -2747,7 +2762,247 @@
       });
     }
 
-    /* 格式化代码块 */
+    /* §Diff 结构化解析与渲染：带双行号 gutter，hunk 间未显示区域支持加号扩展 */
+
+    /**
+     * 把 unified diff 文本解析为带双行号的结构化行。
+     * 仅接受含合法 @@ 头的标准结构；untracked 伪造 diff（@@ -0,0 +1,N）同样可解析。
+     * @param {string} rawDiff - 单文件的 unified diff 文本
+     * @returns {{rows: Array<object>, hunks: Array<object>}|null} rows 为顺序行，
+     *   每行含 type（meta|hunk|add|del|ctx|eof）、text 与可选 oldLine/newLine；
+     *   无 @@ 头或结构异常（@@ 之前出现正文行）时返回 null，调用方回退纯文本渲染
+     */
+    function parseDiffChunk(rawDiff) {
+      if (!rawDiff) return null;
+      const rows = [];
+      const hunks = [];
+      let oldLine = 0;
+      let newLine = 0;
+      let sawHunk = false;
+      for (const line of rawDiff.split('\n')) {
+        if (line === '') continue; // 仅出现在文本结尾的空串（结尾换行符），不是 diff 行
+        const hunkMatch = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+        if (hunkMatch) {
+          oldLine = parseInt(hunkMatch[1], 10);
+          newLine = parseInt(hunkMatch[3], 10);
+          hunks.push({
+            oldStart: oldLine,
+            // git 在行数为 1 时省略 ",1"，缺省按 1 行处理
+            oldLines: hunkMatch[2] === undefined ? 1 : parseInt(hunkMatch[2], 10),
+            newStart: newLine,
+            newLines: hunkMatch[4] === undefined ? 1 : parseInt(hunkMatch[4], 10)
+          });
+          rows.push({ type: 'hunk', text: line });
+          sawHunk = true;
+          continue;
+        }
+        if (line.startsWith('diff --git') || line.startsWith('--- ') || line.startsWith('+++ ')
+          || line.startsWith('index ') || line.startsWith('new file mode') || line.startsWith('deleted file mode')
+          || line.startsWith('old mode') || line.startsWith('new mode') || line.startsWith('similarity index')
+          || line.startsWith('rename from') || line.startsWith('rename to') || line.startsWith('copy from')
+          || line.startsWith('copy to') || line.startsWith('Binary files')) {
+          rows.push({ type: 'meta', text: line });
+          continue;
+        }
+        if (!sawHunk) {
+          // @@ 之前出现正文行：非标准结构（如手工拼接的占位文本），放弃结构化
+          return null;
+        }
+        if (line.startsWith('+')) {
+          rows.push({ type: 'add', text: line, newLine: newLine });
+          newLine += 1;
+        } else if (line.startsWith('-')) {
+          rows.push({ type: 'del', text: line, oldLine: oldLine });
+          oldLine += 1;
+        } else if (line.startsWith('\\')) {
+          // "\ No newline at end of file" 标记：无行号，不推进游标
+          rows.push({ type: 'eof', text: line });
+        } else {
+          // 上下文行：两种前缀（空格标记或空行内容）都不推进行号以外信息
+          rows.push({ type: 'ctx', text: line, oldLine: oldLine, newLine: newLine });
+          oldLine += 1;
+          newLine += 1;
+        }
+      }
+      if (!hunks.length) return null;
+      return { rows, hunks };
+    }
+
+    /**
+     * 合并重叠/相邻的行号区间（1-based 闭区间），输出按起点升序的不相交区间。
+     * @param {Array<[number, number]>} ranges - 原始区间列表
+     * @returns {Array<[number, number]>} 合并后的区间列表
+     */
+    function mergeLineRanges(ranges) {
+      const sorted = ranges.filter(([s, e]) => e >= s && s >= 1).sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const [s, e] of sorted) {
+        const last = merged[merged.length - 1];
+        if (last && s <= last[1] + 1) last[1] = Math.max(last[1], e);
+        else merged.push([s, e]);
+      }
+      return merged;
+    }
+
+    /** 结构化行对应的染色 class，与既有 formatDiffLines 的类名保持一致以便样式与查找复用 */
+    function diffRowClass(type) {
+      if (type === 'add') return 'line-add';
+      if (type === 'del') return 'line-del';
+      if (type === 'hunk') return 'line-hunk';
+      if (type === 'meta') return 'line-file';
+      if (type === 'eof') return 'line-eof';
+      return '';
+    }
+
+    /**
+     * 渲染单条结构化 Diff 行：双行号 gutter（sticky 贴左）+ 行内容。
+     * 行内容单独包一层 .diff-line-content，查找高亮只重写内容层，不破坏行号结构。
+     */
+    function diffRowHtml(row) {
+      const noOld = row.oldLine != null ? String(row.oldLine) : '';
+      const noNew = row.newLine != null ? String(row.newLine) : '';
+      const cls = diffRowClass(row.type);
+      const escaped = escapeHtml(row.text) || '&nbsp;';
+      return `<span class="diff-line${cls ? ` ${cls}` : ''}">`
+        + `<span class="diff-line-gutter">`
+        + `<span class="diff-line-no old">${noOld}</span>`
+        + `<span class="diff-line-no new">${noNew}</span>`
+        + `</span>`
+        + `<span class="diff-line-content">${escaped}</span></span>`;
+    }
+
+    /** 从扩展缓存中定位单行内容；缓存块按请求起点任意对齐，逐块扫描即可 */
+    function lookupExpandedLine(linesCache, lineNo) {
+      for (const [start, lines] of linesCache) {
+        if (lineNo >= start && lineNo < start + lines.length) return lines[lineNo - start];
+      }
+      return null;
+    }
+
+    /**
+     * 渲染行号空间 [from, to] 内的未显示区域：已扩展的行按普通上下文样式补出
+     * （带新文件行号），剩余部分渲染为提示条，两端分别放向下/向上扩展的加号
+     * 按钮（贴剩余段上/下边界；扩展后按钮随剩余段边界移动，扩尽自然消失）。
+     * @param {number} from - 区间起点（1-based 新文件行号）
+     * @param {number} to - 区间终点
+     * @param {object} state - diffExpandState 条目
+     * @param {string} stateKey - 扩展状态键（按钮回传定位）
+     */
+    function renderGapSegment(from, to, state, stateKey) {
+      if (from > to) return '';
+      // 该区间内已扩展显示的部分（ranges 与 [from,to] 的交集）
+      const expandedInGap = [];
+      for (const [s, e] of state.ranges) {
+        const start = Math.max(s, from);
+        const end = Math.min(e, to);
+        if (start <= end) expandedInGap.push([start, end]);
+      }
+      const parts = [];
+      for (const [s, e] of expandedInGap) {
+        for (let lineNo = s; lineNo <= e; lineNo += 1) {
+          const line = lookupExpandedLine(state.linesCache, lineNo);
+          // 缓存缺失（理论上不会发生）时跳过该行，不阻断其余渲染
+          if (line == null) continue;
+          parts.push(diffRowHtml({ type: 'ctx', text: ` ${line}`, oldLine: null, newLine: lineNo }));
+        }
+      }
+      // 剩余未显示段 = 区间减去已扩展部分
+      const remaining = [];
+      let cursor = from;
+      for (const [s, e] of expandedInGap) {
+        if (s > cursor) remaining.push({ start: cursor, end: s - 1 });
+        cursor = Math.max(cursor, e + 1);
+      }
+      if (cursor <= to) remaining.push({ start: cursor, end: to });
+      const firstRemaining = remaining[0];
+      if (firstRemaining) {
+        const lastRemaining = remaining[remaining.length - 1];
+        const hiddenCount = remaining.reduce((sum, seg) => sum + (seg.end - seg.start + 1), 0);
+        const expandButton = (dir, anchor, title) =>
+          `<button type="button" class="diff-expand-btn" data-action="diff-expand" data-key="${escapeHtml(stateKey)}"`
+          + ` data-dir="${dir}" data-start="${anchor}" title="${title}">＋</button>`;
+        parts.push(`<span class="diff-expand-row">`
+          + `<span class="diff-line-gutter"><span class="diff-line-no old"></span><span class="diff-line-no new"></span></span>`
+          + `<span class="diff-expand-area">`
+          + expandButton('down', firstRemaining.start, `向下扩展显示 ${DIFF_EXPAND_STEP} 行`)
+          + `<span class="diff-expand-hint">⋯ 未显示 ${hiddenCount} 行</span>`
+          + expandButton('up', lastRemaining.end, `向上扩展显示 ${DIFF_EXPAND_STEP} 行`)
+          + `</span></span>`);
+      }
+      return parts.join('');
+    }
+
+    /**
+     * 结构化 Diff 渲染主体：文件头 meta 行 → 按 hunk 顺序输出 diffChunk 行，
+     * hunk 之间与首尾的未显示区域由 renderGapSegment 补出（含加号扩展按钮）。
+     * 首次渲染时异步探明目标版本总行数（meta），到达后重渲染补出尾部按钮。
+     * @param {object} parsed - parseDiffChunk 的解析结果
+     * @param {string} stateKey - 扩展状态键
+     * @param {object} contentSource - 行内容读取方式 {repoPath, filePath, revision, worktreePath}
+     * @param {object} renderArgs - renderFileBodyContent 的原始入参（重渲染用）
+     * @returns {string} body 内容 HTML
+     */
+    function renderStructuredDiff(parsed, stateKey, contentSource, renderArgs) {
+      const existing = diffExpandState.get(stateKey);
+      const state = existing || {
+        ranges: [],
+        totalLines: null,
+        unexpandable: false,
+        metaLoading: false,
+        linesCache: new Map(),
+        contentSource,
+        renderArgs,
+        stateKey
+      };
+      if (!existing) diffExpandState.set(stateKey, state);
+
+      // 删除文件的目标版本不存在（无行空间），行号 gutter 保留但不提供扩展
+      const isDeleted = parsed.hunks.every(h => h.newLines === 0);
+
+      // 按 diffChunk 顺序分组：开头的文件头 meta 行 + 逐 hunk 行组
+      const metaHead = [];
+      const hunkRowGroups = [];
+      let current = null;
+      for (const row of parsed.rows) {
+        if (row.type === 'hunk') {
+          current = [row];
+          hunkRowGroups.push(current);
+        } else if (current) {
+          current.push(row);
+        } else {
+          metaHead.push(row);
+        }
+      }
+
+      const out = metaHead.map(diffRowHtml);
+      let cursor = 1; // 尚未输出到的下一个新文件行号
+      for (let i = 0; i < parsed.hunks.length; i += 1) {
+        const hunk = parsed.hunks[i];
+        if (hunk.newLines > 0) {
+          // hunk 之前的未显示区域（含已扩展行与加号提示条）
+          out.push(renderGapSegment(cursor, hunk.newStart - 1, state, stateKey));
+          out.push(...hunkRowGroups[i].map(diffRowHtml));
+          cursor = hunk.newStart + hunk.newLines;
+        } else {
+          // 纯删除 hunk：不占新文件行号空间，行紧跟上一块输出（顺序与 diffChunk 一致）
+          out.push(...hunkRowGroups[i].map(diffRowHtml));
+        }
+      }
+      if (!isDeleted) {
+        // 尾部未显示区域；totalLines 未探明时 renderGapSegment 收到 null 边界不输出，
+        // meta 到达后的重渲染会补出
+        out.push(renderGapSegment(cursor, state.totalLines ?? (cursor - 1), state, stateKey));
+      }
+
+      // 首次渲染时异步探明总行数；失败（超大/二进制/缺失）永久放弃扩展
+      if (!isDeleted && state.totalLines == null && !state.unexpandable && !state.metaLoading) {
+        state.metaLoading = true;
+        fetchFileLinesMeta(state);
+      }
+      return `<pre class="diff-pre diff-pre-structured"><code>${out.join('')}</code></pre>`;
+    }
+
+    /* 格式化代码块（非标准 diff 的回退渲染：仅按前缀染色，无行号与扩展） */
     function formatDiffLines(rawDiff) {
       if (!rawDiff) return '<div style="padding: 16px; color: var(--text-muted);">无代码差异或二进制文件变更</div>';
       const lines = rawDiff.split('\n');
@@ -2796,9 +3051,11 @@
       if (open && query) {
         // 转义正则元字符，仅借助 Unicode 正则保留忽略大小写后的准确原文偏移。
         const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
-        document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line:not(.line-file):not(.line-hunk)')
-          .forEach(line => {
-            const text = line.textContent;
+        // 只在行内容层（.diff-line-content）内查找：行号 gutter 不参与匹配，
+        // 高亮重写也不会破坏双行号结构
+        document.querySelectorAll('#diffResultsContainer .diff-file-body .diff-line:not(.line-file):not(.line-hunk) .diff-line-content')
+          .forEach(contentCell => {
+            const text = contentCell.textContent;
             // Diff 标头、块说明和行首的 +/-/空格标记不属于源码，避免出现伪匹配。
             if (!/^[ +\-]/.test(text)) return;
             const fragment = document.createDocumentFragment();
@@ -2815,7 +3072,7 @@
             }
             if (offset) {
               fragment.append(document.createTextNode(text.slice(offset)));
-              line.replaceChildren(fragment);
+              contentCell.replaceChildren(fragment);
             }
           });
       }
@@ -2877,12 +3134,28 @@
       toggle.focus({ preventScroll: true });
     }
 
+    /**
+     * 重置卡片内所有文件 body 的上下文扩展：清空已扩展区间并恢复初始
+     * hunk 视图（需求：收起后此前扩展的行不再展示，加号状态重置）。
+     * totalLines 与行缓存保留，避免再次展开时重复探测。
+     * @param {HTMLElement} card - diff-file-card 卡片
+     */
+    function resetDiffFileExpand(card) {
+      card.querySelectorAll('.diff-file-body[data-state-key]').forEach((body) => {
+        const state = diffExpandState.get(body.dataset.stateKey);
+        if (!state || !state.ranges.length) return;
+        state.ranges = [];
+        rerenderDiffFileBody(body.dataset.stateKey);
+      });
+    }
+
     /* 手风琴开关单个文件 Diff；差异视图与提交侧栏共用，靠 header 元素就近定位卡片 */
     function toggleDiffFileCard(header) {
       const card = header?.closest('.diff-file-card');
-      if (card) {
-        setDiffFileExpanded(card, header, !card.classList.contains('expanded'));
-      }
+      if (!card) return;
+      const willExpand = !card.classList.contains('expanded');
+      setDiffFileExpanded(card, header, willExpand);
+      if (!willExpand) resetDiffFileExpand(card);
     }
 
     /**
@@ -2904,12 +3177,13 @@
       }
     }
 
-    /* 全部展开 / 全部收起控制 */
+    /* 全部展开 / 全部收起控制；收起时同步重置各文件的上下文扩展 */
     function toggleAllDiffs(expand) {
       const cards = document.querySelectorAll('.diff-file-card');
       cards.forEach(card => {
         card.classList.toggle('expanded', expand);
         card.querySelector('.diff-file-header')?.setAttribute('aria-expanded', String(expand));
+        if (!expand) resetDiffFileExpand(card);
       });
     }
 
@@ -2990,6 +3264,8 @@
 
       const filePath = escapeHtml(file.filePath || '');
       const idAttr = ctx.cardId ? ` id="${escapeHtml(ctx.cardId)}"` : '';
+      // data-state-key 供上下文扩展预览就地定位并重渲染 body
+      const stateKeyAttr = ctx.stateKey ? ` data-state-key="${escapeHtml(ctx.stateKey)}"` : '';
       return `
         <div${idAttr} class="diff-file-card">
           <div class="diff-file-header" data-action="toggle-diff-file" role="button" tabindex="0" aria-expanded="false">
@@ -3002,15 +3278,122 @@
               ${statTag}
             </div>
           </div>
-          <div class="diff-file-body">
+          <div class="diff-file-body"${stateKeyAttr}>
             ${ctx.bodyHtml}
           </div>
         </div>
       `;
     }
 
+    /** 请求 /api/file-lines；失败抛出带中文信息的错误（服务端错误信息直接透传） */
+    async function fetchFileLines(contentSource, start, count) {
+      const params = new URLSearchParams({
+        repoPath: contentSource.repoPath || '',
+        filePath: contentSource.filePath,
+        revision: contentSource.revision || 'HEAD',
+        start: String(start),
+        count: String(count)
+      });
+      if (contentSource.worktreePath) params.set('worktreePath', contentSource.worktreePath);
+      const resp = await fetch(`/api/file-lines?${params}`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    /**
+     * 探明目标版本总行数（meta 请求），成功后重渲染 body 补出尾部扩展按钮；
+     * 超大/二进制/文件缺失时标记不可扩展，渲染层不再出加号。
+     */
+    async function fetchFileLinesMeta(state) {
+      try {
+        const data = await fetchFileLines(state.contentSource, 1, 1);
+        state.totalLines = data.totalLines;
+        if (data.lines.length) state.linesCache.set(data.start, data.lines);
+      } catch {
+        state.unexpandable = true;
+      } finally {
+        state.metaLoading = false;
+        rerenderDiffFileBody(state.stateKey);
+      }
+    }
+
+    /**
+     * 处理加号按钮点击：按方向计算本次扩展的 20 行区间，拉取内容写入
+     * 扩展状态后重渲染该文件 body。按钮随剩余段边界移动由重渲染自然产生，
+     * 区间扩尽后提示条不再输出，按钮消失。
+     * @param {HTMLElement} btn - data-action="diff-expand" 的加号按钮
+     */
+    async function expandDiffContext(btn) {
+      const stateKey = btn.dataset.key;
+      const state = diffExpandState.get(stateKey);
+      if (!state) return;
+      const dir = btn.dataset.dir === 'up' ? 'up' : 'down';
+      const anchor = parseInt(btn.dataset.start, 10);
+      if (!Number.isFinite(anchor)) return;
+      let start;
+      let count;
+      if (dir === 'down') {
+        start = anchor;
+        count = state.totalLines != null
+          ? Math.min(DIFF_EXPAND_STEP, state.totalLines - anchor + 1)
+          : DIFF_EXPAND_STEP;
+      } else {
+        start = Math.max(1, anchor - DIFF_EXPAND_STEP + 1);
+        count = anchor - start + 1;
+      }
+      if (count <= 0) return;
+      btn.disabled = true;
+      try {
+        const data = await fetchFileLines(state.contentSource, start, Math.min(count, DIFF_EXPAND_MAX_COUNT));
+        state.totalLines = data.totalLines;
+        if (data.lines.length) {
+          state.linesCache.set(data.start, data.lines);
+          state.ranges = mergeLineRanges([...state.ranges, [data.start, data.start + data.lines.length - 1]]);
+        }
+        rerenderDiffFileBody(stateKey);
+      } catch {
+        // 读取失败（文件被改写、版本消失等）：恢复按钮，保留既有扩展状态
+        btn.disabled = false;
+      }
+    }
+
+    /** 按扩展状态就地重渲染单个文件 body（重渲染后重绑 body 级动作） */
+    function rerenderDiffFileBody(stateKey) {
+      const body = document.querySelector(`.diff-file-body[data-state-key="${CSS.escape(stateKey)}"]`);
+      const state = diffExpandState.get(stateKey);
+      if (!body || !state || !state.renderArgs) return;
+      const { file, sourceRef, targetRef, repoPath, worktreePath } = state.renderArgs;
+      body.innerHTML = renderFileBodyContent(file, sourceRef, targetRef, repoPath, worktreePath, stateKey);
+      bindDiffFileBodyActions(body);
+    }
+
+    /**
+     * 为（重）渲染后的文件 body 绑定扩展按钮与图片占位（bindDiffViewActions
+     * 的 body 级子集）；局部重渲染会重建这些元素，必须就地重绑。
+     * @param {HTMLElement} scope - 文件 body 或更大的容器
+     */
+    function bindDiffFileBodyActions(scope) {
+      bindActions(scope, {
+        'diff-expand': (el) => expandDiffContext(el)
+      });
+      scope.querySelectorAll('.image-diff-preview-img').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+          if (img.nextElementSibling) img.nextElementSibling.style.display = 'block';
+        });
+      });
+    }
+
+    /** 清空指定场景（'diffview' | 'commit'）的扩展状态：diff 数据更新后旧上下文作废 */
+    function clearDiffExpandState(scene) {
+      for (const key of diffExpandState.keys()) {
+        if (key.startsWith(`${scene}::`)) diffExpandState.delete(key);
+      }
+    }
+
     /* 渲染单个文件的差异卡片内容：若是图片则渲染左右对比，否则渲染代码 diff */
-    function renderFileBodyContent(file, sourceRef, targetRef, repoPath, worktreePath) {
+    function renderFileBodyContent(file, sourceRef, targetRef, repoPath, worktreePath, stateKey) {
       const isImg = file.isImage || isImageFilePath(file.filePath);
       if (isImg) {
         // 工作区模式即使有两侧提交 SHA，也必须读取磁盘，才能展示未提交及新增图片。
@@ -3056,6 +3439,18 @@
         `;
       }
 
+      // 结构化渲染：带双行号 gutter 与上下文扩展按钮；行内容版本与图片新图一致
+      // （工作区模式读盘，否则读目标 revision）。无 stateKey 或解析失败时回退纯文本染色。
+      const parsed = stateKey ? parseDiffChunk(file.diffChunk) : null;
+      if (parsed) {
+        const contentSource = {
+          repoPath: repoPath || worktreePath,
+          filePath: file.filePath,
+          revision: worktreePath ? 'WORKTREE' : targetRef,
+          worktreePath: worktreePath || null
+        };
+        return renderStructuredDiff(parsed, stateKey, contentSource, { file, sourceRef, targetRef, repoPath, worktreePath });
+      }
       const formattedCode = formatDiffLines(file.diffChunk);
       return `<pre class="diff-pre"><code>${formattedCode}</code></pre>`;
     }
@@ -3092,6 +3487,8 @@
     function renderDiffView(diff, preserveShell = false) {
       const container = document.getElementById('diffResultsContainer');
       const restoreFindFocus = document.activeElement?.id === 'diffFindInput';
+      // 新 Diff 数据意味着旧的扩展上下文全部作废
+      clearDiffExpandState('diffview');
       const files = diff.files || [];
       // 服务端数值字段统一收敛为数字后再进 HTML 插值，保证异常响应也不会注入标记
       const ahead = Number(diff.ahead) || 0;
@@ -3226,15 +3623,19 @@
 
       const sortedDiffFiles = sortDiffFiles(files);
 
+      // 扩展预览状态键按目标内容来源隔离：工作区读盘 vs 目标 revision
+      const targetContentBase = imageWorktreePath ? `WORKTREE:${imageWorktreePath}` : targetRef;
       const fileCardsHtml = sortedDiffFiles.map((f, idx) => {
+        const stateKey = `diffview::${targetContentBase}::${f.filePath}`;
         const bodyContent = renderFileBodyContent(
           f,
           sourceRef,
           targetRef,
           currentRepo,
-          imageWorktreePath
+          imageWorktreePath,
+          stateKey
         );
-        return renderDiffFileCard(f, { cardId: `diff-card-${idx}`, bodyHtml: bodyContent });
+        return renderDiffFileCard(f, { cardId: `diff-card-${idx}`, bodyHtml: bodyContent, stateKey });
       }).join('');
 
       const statBarHtml = `
@@ -3341,14 +3742,9 @@
           toggleDiffFileCard(header);
         });
       });
-      // 图片加载失败时隐藏预览并显示占位说明（原内联 onerror 的等价迁移；
-      // 绑定在同一同步任务内完成，早于任何 error 事件派发，无遗漏窗口）
-      container.querySelectorAll('.image-diff-preview-img').forEach((img) => {
-        img.addEventListener('error', () => {
-          img.style.display = 'none';
-          if (img.nextElementSibling) img.nextElementSibling.style.display = 'block';
-        });
-      });
+      // 图片占位与上下文扩展按钮属 body 级动作，统一走共享绑定；
+      // 绑定在同一同步任务内完成，早于任何 error 事件派发，无遗漏窗口
+      bindDiffFileBodyActions(container);
     }
 
     /**
@@ -4431,10 +4827,13 @@
       const sourceRev = `${data.sha}^1`;
       const targetRev = data.sha;
       const filesHtml = files.map(f => {
-        const bodyHtml = renderFileBodyContent(f, sourceRev, targetRev, commitRepoPath, null);
-        return renderDiffFileCard(f, { bodyHtml });
+        const stateKey = `commit::${data.sha}::${f.filePath}`;
+        const bodyHtml = renderFileBodyContent(f, sourceRev, targetRev, commitRepoPath, null, stateKey);
+        return renderDiffFileCard(f, { bodyHtml, stateKey });
       }).join('');
       section.innerHTML = filesHtml;
+      // 图片占位与上下文扩展按钮为 body 级动作，需在每次渲染后绑定
+      bindDiffFileBodyActions(section);
       section.querySelectorAll('[data-action="toggle-diff-file"]').forEach((header) => {
         const toggle = () => toggleDiffFileCard(header);
         header.addEventListener('click', (event) => {

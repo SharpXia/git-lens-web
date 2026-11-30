@@ -1156,10 +1156,14 @@ button:disabled {
   color: var(--text-muted);
   border: 1px solid var(--border);
 }
+/* 结构化 Diff 行：双行号 gutter（sticky 贴左，横向滚动时序号列保持可见）+ 行内容。
+   普通行显式铺 code-bg，保证 gutter 背景继承后滚动遮挡不穿帮 */
 .diff-line {
-  padding: 1px 16px;
-  white-space: pre;
-  display: block;
+  display: flex;
+  align-items: baseline;
+  padding: 1px 0;
+  background: var(--code-bg);
+  white-space: normal;
 }
 .diff-line.line-add {
   background-color: var(--diff-add-bg);
@@ -1181,6 +1185,78 @@ button:disabled {
   border-top: 1px solid var(--border-muted);
   border-bottom: 1px solid var(--border-muted);
   margin-top: 6px;
+}
+.diff-line.line-eof {
+  color: var(--text-muted);
+  font-style: italic;
+}
+.diff-line-gutter {
+  flex: 0 0 auto;
+  display: flex;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  /* 继承所在行的染色背景，滚动时序号列遮住下方内容 */
+  background: inherit;
+  user-select: none;
+}
+.diff-line-no {
+  min-width: 3.2em;
+  padding: 0 8px;
+  text-align: right;
+  font-size: 11px;
+  line-height: inherit;
+  color: var(--text-muted);
+}
+.diff-line-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre;
+  padding: 0 16px 0 8px;
+}
+/* hunk 间未显示区域的提示条：两端加号分别向下/向上扩展 */
+.diff-expand-row {
+  display: flex;
+  align-items: stretch;
+  background: var(--code-bg);
+}
+.diff-expand-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px;
+}
+.diff-expand-btn {
+  flex: 0 0 auto;
+  min-width: 24px;
+  height: 18px;
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  background: var(--code-elev-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.diff-expand-btn:hover {
+  color: var(--text-bright);
+  border-color: var(--border-strong);
+  background: var(--card-alt);
+}
+.diff-expand-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.diff-expand-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .empty-diff-box {
   padding: 48px;
