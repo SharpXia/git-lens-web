@@ -6845,11 +6845,13 @@
     }
 
     /* 全局自动刷新：按所选频率链式排队；到点静默刷新当前仓库全部可刷新内容，
-       并替全部「已打开标签页」批量同步远端（后台标签页被节流不跑 tick，
-       由前台标签页代劳；服务端节流窗口保证多标签页不重复 fetch）。
+       并替全部「已打开标签页」批量同步远端。每个标签页（前台与后台）都跑自己的
+       tick——后台页面定时器只是被浏览器节流到分钟级粒度（档位周期下可接受的
+       时间差），数据在后台持续保鲜，切回标签无需补刷；服务端节流窗口保证
+       多标签页对同一仓库不重复 fetch。
        保鲜基线由三处入口共同构成：启动首次刷新（bootstrapSilentRefresh，含后台
-       标签）、标签内切换项目后的静默刷新、本周期 tick；页面不可见或服务已知中断
-       时跳过本 tick（不请求但保持队列） */
+       标签）、标签内切换项目后的静默刷新、本周期 tick；服务已知中断时跳过本
+       tick（不请求但保持队列） */
     function scheduleGlobalAutoRefresh() {
       if (globalAutoRefreshTimer) {
         clearTimeout(globalAutoRefreshTimer);
@@ -6860,7 +6862,10 @@
       if (!interval) return;
       globalAutoRefreshTimer = setTimeout(() => {
         globalAutoRefreshTimer = null;
-        if (currentRepo && !document.hidden && !serviceKnownDown) {
+        // 后台标签页不再跳过 tick：hidden 只会让定时器触发粒度粗化（浏览器节流
+        // 到分钟级，档位周期下可接受），数据在后台持续保鲜，切回标签无需补刷。
+        // 批量远端同步经服务端节流窗口与前台标签页的代拉去重
+        if (currentRepo && !serviceKnownDown) {
           // 不等待刷新完成：批量远端同步可能耗时较长（网络慢的仓库单仓可到 120s
           // 超时），await 会把定时器链停在原地——锁占用期间后续周期全部跳过且
           // 链条本身停止重排。触发即重排，互斥锁保证同一时刻只有一轮在跑
