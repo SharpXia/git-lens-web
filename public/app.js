@@ -6693,7 +6693,28 @@
       }, interval);
     }
 
-    /* 读取全局自动刷新档位（初始化下拉与恢复持久化值；旧键值无缝沿用） */
+    /**
+     * 应用其他标签页同步来的全局自动刷新档位（幂等）：写存储、同步下拉显示、
+     * 值变化时重排本页定时器。各标签页周期一致但触发相位允许有差（用户接受），
+     * 服务端批量 fetch 的节流窗口负责去重，相位差不会造成重复拉取。
+     * @param {string} value - 同步来的档位 id；非法值回落 'off'
+     */
+    function applyExternalAutoRefreshSetting(value) {
+      const normalized = GLOBAL_AUTO_REFRESH_INTERVALS[value] ? value : 'off';
+      const current = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
+      // 值未变化（如重复广播）只对齐显示，不重排定时器（避免把已等待的相位清零）
+      if (current !== normalized) {
+        try { localStorage.setItem(REMOTE_AUTO_FETCH_STORAGE_KEY, normalized); } catch { /* 存储不可用时档位仅本次会话生效 */ }
+        scheduleGlobalAutoRefresh();
+      }
+      const select = document.getElementById('globalAutoRefreshSelect');
+      if (select && select.value !== normalized) select.value = normalized;
+    }
+
+    /* 读取全局自动刷新档位（初始化下拉与恢复持久化值；旧键值无缝沿用）。
+       档位是所有标签页共用的一份配置：修改后桌面模式经主进程 IPC 广播给其他
+       标签页（同源 localStorage 存储层虽共享，但运行中的其他页面实例不会重读，
+       需要显式同步）；浏览器模式监听 storage 事件达成同样的跨标签同步 */
     function initGlobalAutoRefreshControl() {
       const select = document.getElementById('globalAutoRefreshSelect');
       if (!select) return;
@@ -6702,6 +6723,21 @@
       select.addEventListener('change', () => {
         localStorage.setItem(REMOTE_AUTO_FETCH_STORAGE_KEY, select.value);
         scheduleGlobalAutoRefresh();
+        if (isDesktop && typeof window.gitLens?.broadcastAutoRefreshSetting === 'function') {
+          try {
+            window.gitLens.broadcastAutoRefreshSetting(select.value);
+          } catch (err) {
+            console.warn('广播自动刷新档位失败:', err && err.message);
+          }
+        }
+      });
+      // 接收其他标签页的档位变更：桌面走主进程转发（不回发发送方，无回声），
+      // 浏览器走同源 storage 事件（修改者自身天然收不到）
+      if (isDesktop && typeof window.gitLens?.onAutoRefreshSettingChanged === 'function') {
+        window.gitLens.onAutoRefreshSettingChanged(applyExternalAutoRefreshSetting);
+      }
+      window.addEventListener('storage', (e) => {
+        if (e.key === REMOTE_AUTO_FETCH_STORAGE_KEY) applyExternalAutoRefreshSetting(e.newValue);
       });
       scheduleGlobalAutoRefresh();
     }

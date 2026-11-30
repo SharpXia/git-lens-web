@@ -2099,6 +2099,20 @@ function registerIpc() {
     pushTabbarTheme();
   });
 
+  // ---- 全局自动刷新档位同步通道：任一标签页修改档位后转发给其他标签页 ----
+  // 档位是所有标签页共用的一份配置（localStorage 存储层本就同源共享，但运行中
+  // 的其他页面实例不会重读，需要显式广播同步 UI 与定时器）。
+  // 白名单与前端 GLOBAL_AUTO_REFRESH_INTERVALS 档位表保持一致，改动需两处同步。
+  ipcMain.on('git-lens-app:auto-refresh-setting-changed', (event, value) => {
+    const fromAppTab = tabs.some((tab) => isViewAlive(tab.view) && event.sender === tab.view.webContents);
+    if (!fromAppTab) return;
+    if (typeof value !== 'string' || !['off', '30s', '1m', '5m', '10m', '1h'].includes(value)) return;
+    for (const tab of tabs) {
+      if (!isViewAlive(tab.view) || tab.view.webContents === event.sender) continue;
+      tab.view.webContents.send('git-lens:auto-refresh-setting-changed', value);
+    }
+  });
+
   // ---- 标签条通道（契约 §15；仅接受标签条视图自身发起，防应用页面伪造） ----
 
   ipcMain.on('git-lens-tabbar:subscribe', (event) => {

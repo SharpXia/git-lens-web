@@ -70,6 +70,13 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
   const fixture = await createFixture(root);
   const configDir = path.join(root, 'config');
   await fs.writeFile(path.join(configDir, 'config.json'), JSON.stringify({ customDirectories: [fixture.repos] }));
+  // 预置两个标签页（总览 + MR，同一仓库）：覆盖档位全局同步的多页面场景
+  await fs.writeFile(path.join(root, 'electron-user-data', 'tab-state.json'), JSON.stringify({
+    version: 1, activeIndex: 0, tabs: [
+      { search: `?repo=${encodeURIComponent(fixture.repo)}` },
+      { search: `?repo=${encodeURIComponent(fixture.repo)}&tab=mr` },
+    ],
+  }));
   ({ app, env } = await startDesktopApp({ qaRoot: root, runId }));
   hub = await openDesktopChannel({ env });
   ready = await pollUntil(() => {
@@ -80,16 +87,27 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
   const token = (await fs.readFile(env.GIT_LENS_E2E_TOKEN_FILE, 'utf8')).trim();
   await performHandshake(baseUrl, { runId, configDir, headers: { 'X-Git-Lens-Session': token } });
   hub.appPrefix = `${baseUrl}/`;
-  const [target] = await hub.waitForAppTargets(1);
-  const page = await hub.pageFor(target.id, target.url);
+  const targets = await hub.waitForAppTargets(2);
+  // 按 URL 区分两个标签页：page 为主测总览页，pageMr 为档位同步的另一标签
+  const pageSessions = [];
+  for (const target of targets) {
+    const session = await hub.pageFor(target.id, target.url);
+    session._isMr = /tab=mr/.test(target.url);
+    pageSessions.push(session);
+  }
+  const page = pageSessions.find(session => !session._isMr);
+  const pageMr = pageSessions.find(session => session._isMr);
+  assert.ok(page && pageMr, '应恢复出总览与 MR 两个标签页');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].blur());
   const errors = [];
-  page.on('console', entry => {
+  const collectErrors = (session) => session.on('console', entry => {
     // 「Failed to load resource」是 Chromium 对非 2xx 响应的网络层日志：
     // fixture 仓库无远端时 fetch-remotes 按服务端口径返回 409，前端静默 warn，属预期
     if (entry.type !== 'error' || /Electron Security Warning|Failed to load resource/.test(entry.text)) return;
     errors.push(entry.text);
   });
+  collectErrors(page);
+  collectErrors(pageMr);
   await pollUntilAsync(() => page.evaluate(() => document.querySelectorAll('#wtList .list-item').length > 0), 15000);
 
   /* ---- 手动「全量刷新」：不清列表、页面滚动位置保持、胶囊与按钮忙碌态复原 ---- */
@@ -178,6 +196,35 @@ test('桌面全局刷新：手动刷新保持列表与滚动、胶囊反馈、�
     const text = await page.evaluate(() => document.getElementById('autoRefreshMeta')?.textContent || '');
     return /\d{2}:\d{2}:\d{2}$/.test(text) && text !== '';
   }, 15000, { describe: '回到前台应触发一次静默补刷并更新时间戳' });
+
+  /* ---- 档位全局同步：一个标签页修改档位，其他标签页下拉与存储实时跟随 ---- */
+  await pollUntilAsync(() => pageMr.evaluate(() => !!document.getElementById('globalAutoRefreshSelect')), 15000);
+  await page.evaluate(() => {
+    const select = document.getElementById('globalAutoRefreshSelect');
+    select.value = '5m';
+    select.dispatchEvent(new Event('change'));
+  });
+  await pollUntilAsync(
+    async () => (await pageMr.evaluate(() => document.getElementById('globalAutoRefreshSelect')?.value)) === '5m',
+    5000,
+    { describe: '另一标签页的自动刷新下拉应实时同步新档位' }
+  );
+  assert.equal(
+    await pageMr.evaluate(() => localStorage.getItem('git_lens_remote_auto_fetch')),
+    '5m',
+    '共享存储中的档位应为新值'
+  );
+  // 改回 off 收尾（顺带验证反向同步），避免遗留定时器干扰退出协议
+  await page.evaluate(() => {
+    const select = document.getElementById('globalAutoRefreshSelect');
+    select.value = 'off';
+    select.dispatchEvent(new Event('change'));
+  });
+  await pollUntilAsync(
+    async () => (await pageMr.evaluate(() => document.getElementById('globalAutoRefreshSelect')?.value)) === 'off',
+    5000,
+    { describe: '改回 off 后另一标签页应同步' }
+  );
 
   assert.deepEqual(errors, [], '页面不应产生 console 错误');
   passed = true;
