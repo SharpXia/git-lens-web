@@ -3676,7 +3676,10 @@
         mode
       });
       try {
-        const res = await fetch(`/api/diff-refs?${params}`);
+        const res = await fetch(`/api/diff-refs?${params}`, {
+          // 兜底超时：防止连接半开时预取永不 settle 卡住整轮静默刷新
+          signal: AbortSignal.timeout(60 * 1000)
+        });
         const data = await res.json();
         // 视图已切换（重新比对/换模式/换仓库）时丢弃过期预取
         if (seq !== diffPrefetchSeq) return;
@@ -6689,6 +6692,15 @@
     }
 
     /**
+     * 静默刷新开始时把「上次同步」位置置为进行中：批量远端同步可能耗时较长，
+     * 用户能看到刷新在跑，而不是误以为停在旧时间戳的自动刷新失灵了。
+     */
+    function markGlobalRefreshStarted() {
+      const meta = document.getElementById('autoRefreshMeta');
+      if (meta) meta.textContent = '同步中…';
+    }
+
+    /**
      * 记录最近一次成功同步时间并更新「上次同步」灰字展示；
      * 自动刷新对用户无感知，该时间戳是用户确认自动刷新在工作的唯一线索。
      */
@@ -6744,7 +6756,10 @@
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          // 兜底超时：服务端批量 fetch 受单仓库 120s 超时约束但仓库多时累计可更久，
+          // 连接半开时 fetch 可能永不 settle，会把刷新轮与互斥锁一起挂死
+          signal: AbortSignal.timeout(180 * 1000)
         });
         const data = await res.json();
         if (!data.ok) {
@@ -6775,13 +6790,19 @@
      * @returns {Promise<boolean>} 是否全部内容刷新成功
      */
     async function runGlobalRefresh({ silent = false, withFetch = false } = {}) {
-      if (!currentRepo || globalRefreshing) return false;
+      if (!currentRepo) return false;
+      if (globalRefreshing) {
+        // 上一轮还在跑（批量远端同步可能耗时较长）：手动点击时给出反馈而非无响应
+        if (!silent) showToast('刷新正在进行中，请稍候');
+        return false;
+      }
       globalRefreshing = true;
       const btn = document.getElementById('refreshBtn');
       if (!silent) {
         if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
         setGlobalRefreshBar(true);
       }
+      markGlobalRefreshStarted();
       const failedParts = [];
       // 各路刷新独立容错：单一路径失败不阻断其余内容，最后统一汇总
       const track = (label, promise) => promise.catch(err => {
@@ -6805,7 +6826,10 @@
         ]);
         if (failedParts.length > 0) {
           // 静默（自动刷新）路径失败不打扰用户，由下次 tick 或手动刷新修正；
-          // 服务已知中断时不重复提示（DEF-006：恢复遮罩/提示条已承担告知职责）
+          // 服务已知中断时不重复提示（DEF-006：恢复遮罩/提示条已承担告知职责）。
+          // 时间戳位置显示失败态，避免「同步中…」卡住造成失灵错觉
+          const meta = document.getElementById('autoRefreshMeta');
+          if (meta) meta.textContent = '同步失败，等待下轮';
           if (!silent && !serviceKnownDown) showToast(`部分内容刷新失败：${failedParts.join('、')}`);
           return false;
         }
@@ -6834,10 +6858,13 @@
       const mode = localStorage.getItem(REMOTE_AUTO_FETCH_STORAGE_KEY) || 'off';
       const interval = GLOBAL_AUTO_REFRESH_INTERVALS[mode];
       if (!interval) return;
-      globalAutoRefreshTimer = setTimeout(async () => {
+      globalAutoRefreshTimer = setTimeout(() => {
         globalAutoRefreshTimer = null;
         if (currentRepo && !document.hidden && !serviceKnownDown) {
-          await runGlobalRefresh({ silent: true, withFetch: true });
+          // 不等待刷新完成：批量远端同步可能耗时较长（网络慢的仓库单仓可到 120s
+          // 超时），await 会把定时器链停在原地——锁占用期间后续周期全部跳过且
+          // 链条本身停止重排。触发即重排，互斥锁保证同一时刻只有一轮在跑
+          runGlobalRefresh({ silent: true, withFetch: true });
         }
         scheduleGlobalAutoRefresh();
       }, interval);
