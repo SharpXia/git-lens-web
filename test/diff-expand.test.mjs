@@ -89,7 +89,11 @@ async function readCardState(page, filePath) {
       disabled: btn.disabled,
     }));
     const hints = [...body.querySelectorAll('.diff-expand-hint')].map(el => el.textContent);
-    return { expanded: card.classList.contains('expanded'), rows, buttons, hints };
+    // DOM 顺序序列：普通行记其新行号，扩展提示条记 'expand'，用于断言贴边位置
+    const sequence = [...body.querySelector('code').children].map(el => (
+      el.classList.contains('diff-expand-row') ? 'expand' : (el.querySelector('.diff-line-no.new')?.textContent || '')
+    ));
+    return { expanded: card.classList.contains('expanded'), rows, buttons, hints, sequence };
   }, filePath);
 }
 
@@ -165,6 +169,12 @@ test('Diff 上下文扩展预览：@@ 行 ＋ 倒序加载、范围更新、扩�
     assert.equal(line21.text, ' line-21');
     assert.equal(line21.oldLine, '21', '未变更行的新旧行号应一致');
     assert.match(hunkHeaderOf(state), /^@@ -2,27 \+2,27 @@$/, '@@ 范围应更新为实际显示范围');
+    // @@ 行（带 ＋）应移动到本次扩展内容的最上面行位置：先于第 21 行出现
+    const hunkIdx = state.rows.findIndex(row => row.text.startsWith('@@'));
+    const line21Idx = state.rows.findIndex(row => row.newLine === '21');
+    assert.ok(hunkIdx < line21Idx, '@@ 行应位于扩展后内容的最上面行位置');
+    const line22Idx = state.rows.findIndex(row => row.newLine === '22');
+    assert.ok(line21Idx < line22Idx, '扩展行应在 @@ 行与 hunk 原始内容之间按行号排列');
     // 剩余 gap [1,1]：上方 ＋ 移动到新的显示顶部 2（下方提示条不受影响）
     assert.deepEqual(state.buttons.filter(btn => btn.dir === 'up').map(btn => btn.start), ['2']);
     assert.equal(state.hints.filter(hint => hint.includes('1 行')).length, 1, '剩余 1 行应提示');
@@ -196,6 +206,9 @@ test('Diff 上下文扩展预览：@@ 行 ＋ 倒序加载、范围更新、扩�
     assert.equal(state.rows.find(row => row.newLine === '48')?.text, ' line-48');
     // 剩余 gap [49,50]：down ＋ 移动到新的显示底部 48
     assert.deepEqual(state.buttons.filter(btn => btn.dir === 'down').map(btn => btn.start), ['48']);
+    // 提示条应贴在本次新加载内容的最下面一行（48）之下
+    const seq = state.sequence;
+    assert.ok(seq.indexOf('48') < seq.indexOf('expand'), '提示条应位于新加载内容的最下面行之后');
     assert.match(hunkHeaderOf(state), /^@@ -1,48 \+1,48 @@$/, '下方扩展同样计入 @@ 范围（顶部已扩尽到行 1）');
     await clickExpand(page, FILE, 'down', '48');
     await page.waitForFunction(() => (

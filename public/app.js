@@ -2951,9 +2951,10 @@
     }
 
     /**
-     * 渲染 hunk 的 @@ 头行：上方扩展的 ＋ 按钮放在行号位置，剩余未显示行数
-     * 提示并入行尾；范围段按实际已显示行数更新（向上/向下扩展都是未变更行，
-     * old/new 各占一行，纯新增 hunk 的 old 侧不参与扩展计数）。
+     * 渲染 hunk 的 @@ 头行：位于该 hunk 已显示块的最上面行位置（上方剩余
+     * 未显示区域的下边界），＋ 按钮放在行号位置、剩余行数并入行尾；
+     * 范围段按实际已显示行数更新（向上/向下扩展都是未变更行，old/new 各占
+     * 一行，纯新增 hunk 的 old 侧不参与扩展计数）。
      */
     function renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, state, stateKey) {
       const oldExists = hunk.oldStart >= 1;
@@ -3066,12 +3067,14 @@
         const downGapEndResolved = downGapEnd ?? (total ?? hunkBottom);
         const downCount = contiguousExpandedCount(state.ranges, hunkBottom + 1, 'down');
 
-        // 上方 gap：已扩展行贴 @@ 行上方补出，剩余行数交给 @@ 行提示
+        // 上方 gap：@@ 行承载剩余行数与 ＋，位于已显示块的最上面行位置
+        // （贴剩余段下边界）；向上扩展的行插入 @@ 行之下，扩展后 @@ 行随
+        // 显示块顶部上移。下方提示条同理贴在已显示内容的最后一行之下。
         const upGapEnd = hunkTop - 1;
-        out.push(renderExpandedRows(cursor, upGapEnd, state, hunk));
         const upRemaining = remainingInGap(cursor, upGapEnd, state.ranges)
           .reduce((sum, seg) => sum + seg.end - seg.start + 1, 0);
         out.push(renderHunkHeaderRow(hunk, upCount, downCount, upRemaining, state, stateKey));
+        out.push(renderExpandedRows(cursor, upGapEnd, state, hunk));
         out.push(...hunkRowGroups[i].filter(row => row.type !== 'hunk').map(diffRowHtml));
         cursor = hunkBottom + 1;
 
