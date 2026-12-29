@@ -90,8 +90,11 @@ export function buildDesktopEnv({ qaRoot, runId, suffix = '' } = {}) {
   const artifactsDir = path.join(qaRoot, suffix ? `artifacts-${suffix}` : 'artifacts');
   const userDataDir = path.join(qaRoot, suffix ? `electron-user-data-${suffix}` : 'electron-user-data');
   return {
-    // 继承 PATH 等基础变量，但剥离可能劫持 git 上下文的变量
-    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'].includes(k))),
+    // Electron 转发环境时可能丢失空值，继承半组 GIT_CONFIG_* 会使所有 Git 命令失败。
+    // 测试仓库使用独立配置，不继承宿主进程的临时 Git 参数。
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+      !['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'].includes(k)
+      && !/^GIT_CONFIG_(COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/.test(k))),
     GIT_LENS_USER_DATA: userDataDir,
     GIT_LENS_E2E_READY_FILE: path.join(artifactsDir, 'ready.json'),
     GIT_LENS_E2E_TOKEN_FILE: path.join(artifactsDir, 'token.txt'),

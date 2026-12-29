@@ -60,6 +60,20 @@ test('桌面启动器环境构造：E2E 钩子、服务配置与 git 隔离全�
   assert.equal(withGitDir.GIT_DIR, undefined);
 });
 
+test('桌面启动器隔离宿主 Git 临时参数，包括可能被 Electron 丢弃的空配置值', t => {
+  const injected = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'test.key', GIT_CONFIG_VALUE_0: '', GIT_CONFIG_PARAMETERS: "'test.key'=''" };
+  const previous = new Map(Object.keys(injected).map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, injected);
+  const env = buildDesktopEnv({ qaRoot: os.tmpdir(), runId: 'qa-env' });
+  for (const key of previous.keys()) assert.equal(key in env, false);
+});
+
 test('桌面启动器环境构造：suffix 产出独立实例目录（多标签第二实例隔离单实例锁与就绪文件）', () => {
   const qaRoot = path.join(os.tmpdir(), 'qa-desktop-env-fake');
   const env = buildDesktopEnv({ qaRoot, runId: 'qa-run-8', suffix: 'mtab' });
