@@ -409,6 +409,10 @@ export async function detectMainBranch(repoPath, worktrees = null) {
  * 仅依赖 `branch --merged` 会漏掉经过协调分支、cherry-pick 或 squash 合入的改动。
  * 这里同时检查提交祖先关系、最终树内容和补丁等价性，避免把已完整合入的并行分支
  * 误标成“未合并”。
+ * @param {string} repoPath - 仓库路径
+ * @param {string} mainBranch - 对应基准的引用或提交
+ * @param {string} branchName - 目标引用或提交
+ * @returns {Promise<object>} 是否合入及判断依据
  */
 export async function getBranchMergeStatus(repoPath, mainBranch, branchName) {
   let isDirectlyMerged = false;
@@ -419,25 +423,34 @@ export async function getBranchMergeStatus(repoPath, mainBranch, branchName) {
     // 非祖先关系并不代表改动未合入，继续检查内容和补丁。
   }
 
+  let mainTree;
   let isTreeEqual = false;
   try {
-    const [mainTree, branchTree] = await Promise.all([
-      runGit(repoPath, ['rev-parse', `${mainBranch}^{tree}`]),
-      runGit(repoPath, ['rev-parse', `${branchName}^{tree}`])
-    ]);
-    isTreeEqual = mainTree === branchTree;
+    const trees = await runGit(repoPath, ['rev-parse', `${mainBranch}^{tree}`, `${branchName}^{tree}`]);
+    const [baseTree, branchTree] = trees.split('\n');
+    mainTree = baseTree;
+    isTreeEqual = Boolean(mainTree) && mainTree === branchTree;
   } catch {
     // 引用失效或仓库状态异常时按未合入处理。
+  }
+
+  // 已经是祖先时目标没有独有补丁，三方合并也会原样保留基准。避免重复遍历提交图和写树。
+  if (isDirectlyMerged) {
+    return {
+      isMerged: true, isDirectlyMerged: true, isMergedByContent: true, isTreeEqual,
+      isPatchEquivalent: true, isMergeTreeEqual: true, mergeType: 'direct'
+    };
   }
 
   let isPatchEquivalent = false;
   try {
     const cherryOutput = await runGit(repoPath, ['cherry', mainBranch, branchName]);
     const cherryLines = cherryOutput.split('\n').map(line => line.trim()).filter(Boolean);
-    const mergeCommits = await runGit(repoPath, ['rev-list', '--merges', `${mainBranch}..${branchName}`]);
-    // `-` 表示该提交的补丁已在主分支中，`+` 才是仍未被吸收的独有补丁。
-    // `git cherry` 不展开 merge commit；存在未进入主分支的 merge commit 时，不能只凭空输出误判。
-    isPatchEquivalent = !mergeCommits && cherryLines.every(line => !line.startsWith('+'));
+    // cherry 不展开合并提交。只在所有普通提交均等价时，额外核对是否漏掉独有的合并提交。
+    if (cherryLines.length && cherryLines.every(line => line.startsWith('-'))) {
+      const merge = await runGit(repoPath, ['rev-list', '--merges', '-1', `${mainBranch}..${branchName}`]);
+      isPatchEquivalent = !merge;
+    }
   } catch {
     // 没有共同基线或引用不可解析时，不能仅凭补丁结果判定安全。
   }
@@ -449,7 +462,6 @@ export async function getBranchMergeStatus(repoPath, mainBranch, branchName) {
     const mergeResult = await runGitResult(repoPath, ['merge-tree', '--write-tree', mainBranch, branchName]);
     if (mergeResult.ok) {
       const mergeTree = mergeResult.stdout.trim().split(/\s+/)[0];
-      const mainTree = await runGit(repoPath, ['rev-parse', `${mainBranch}^{tree}`]);
       isMergeTreeEqual = Boolean(mergeTree) && mergeTree === mainTree;
     }
   } catch {
@@ -457,10 +469,9 @@ export async function getBranchMergeStatus(repoPath, mainBranch, branchName) {
   }
 
   const isMergedByContent = isTreeEqual || isPatchEquivalent || isMergeTreeEqual;
-  const isMerged = isDirectlyMerged || isMergedByContent;
+  const isMerged = isMergedByContent;
   let mergeType = 'unmerged';
-  if (isDirectlyMerged) mergeType = 'direct';
-  else if (isTreeEqual) mergeType = 'tree';
+  if (isTreeEqual) mergeType = 'tree';
   else if (isMergeTreeEqual) mergeType = 'merge-tree';
   else if (isPatchEquivalent) mergeType = 'patch';
 
@@ -698,83 +709,85 @@ async function compareBranchChangedFiles(repoPath, mainBranch, branchName) {
 }
 
 /**
- * 读取一段提交范围内每个普通提交直接改过的路径。
- * 已经通过正常 merge 进入主分支的分支会由祖先关系判断；这里跳过 merge commit，
- * 避免把合并两个大型分支时产生的全量路径误当成某个分支的整合证据。
+ * 解析 --raw -z 的目标文件模式和对象 ID。路径可以包含空格、换行、通配符，
+ * 不能把展示用的路径字符串当作内容相同的证据。禁用重命名后，旧路径的删除也要核对。
  */
-async function getCommitPathLog(repoPath, range) {
-  const output = await runGit(repoPath, ['log', '--no-merges', '--format=%H|%ct', '--name-only', '--no-renames', range]);
+function parseChangedTrees(raw) {
   const commits = [];
-  const bySha = new Map();
-  let current = null;
-  for (const line of output.split('\n')) {
-    const header = line.match(/^([0-9a-f]{40})\|(\d+)$/);
-    if (header) {
-      current = bySha.get(header[1]);
-      if (!current) {
-        current = { sha: header[1], timestamp: Number(header[2]), paths: new Set() };
-        bySha.set(header[1], current);
-        commits.push(current);
-      }
+  const fields = raw.split('\0');
+  let current;
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i].trimStart();
+    if (!field) continue;
+    if (!field.startsWith(':')) {
+      const [sha, tree, timestamp] = field.split(':');
+      current = { sha, tree, timestamp: Number(timestamp), paths: new Map() };
+      commits.push(current);
       continue;
     }
-    if (current && line.trim()) current.paths.add(line.trim());
+    // git diff 没有 log 的提交头，整个输出只有一组路径。
+    if (!current) {
+      current = { paths: new Map() };
+      commits.push(current);
+    }
+    const [, mode, , object] = field.split(' ');
+    current.paths.set(fields[++i], `${mode}:${object}`);
   }
   return commits;
 }
 
 /**
- * 判断当前主分支是否存在“历史整合提交”：该提交覆盖了分支全部改动路径，
- * 且当前仍有差异的路径都能由整合提交或其后的主分支提交解释。它用于识别
- * squash/协调合入后的正常演进，避免把后续修订误报成未合入。
+ * 识别 squash 后基准继续演进的情况。多个版本常会分别修改相同的配置或源码，
+ * 只有历史提交确实包含全部目标内容，或整棵树等于含目标提交的载体，才算交付。
  */
 async function findHistoricalIntegration(repoPath, mainBranch, branchName, historyCache) {
   try {
     const base = await runGit(repoPath, ['merge-base', mainBranch, branchName]);
-    const changedPaths = (await runGit(repoPath, ['diff', '--name-only', base, branchName]))
-      .split('\n').map(p => p.trim()).filter(Boolean);
-    if (!changedPaths.length) return null;
+    const flags = ['--raw', '--no-abbrev', '--no-renames', '-z'];
+    const diff = await runGit(repoPath, ['diff', ...flags, base, branchName, '--']);
+    const changes = parseChangedTrees(diff)[0]?.paths;
+    if (!changes?.size) return null;
+    const changedPaths = [...changes.keys()];
 
-    let history = historyCache.get(base);
-    if (!history) {
-      history = await getCommitPathLog(repoPath, `${base}..${mainBranch}`);
-      historyCache.set(base, history);
+    // 多个版本可能从同一提交分叉，各自之后的整合记录不能混用。
+    const range = `${base}..${mainBranch}`;
+    if (!historyCache.has(range)) {
+      const args = ['log', '--no-merges', '--format=%H:%T:%ct', ...flags, range, '--'];
+      historyCache.set(range, runGit(repoPath, args).then(parseChangedTrees));
     }
+    const history = await historyCache.get(range);
     const branchTipTimestamp = Number(await runGit(repoPath, ['show', '-s', '--format=%ct', branchName]));
-
-    const branchPathSet = new Set(changedPaths);
-    const currentDifferencePaths = (await runGit(repoPath, ['diff', '--name-only', mainBranch, branchName]))
-      .split('\n').map(p => p.trim()).filter(filePath => filePath && branchPathSet.has(filePath));
-
-    // history 按 git log 默认顺序排列为“新到旧”。从旧到新寻找第一个覆盖
-    // 分支改动的提交，后续演进只统计它之后的主分支提交，避免把主分支中与
-    // 该分支无关的文件差异算进来。
-    for (let candidateIndex = history.length - 1; candidateIndex >= 0; candidateIndex -= 1) {
-      const commit = history[candidateIndex];
-      if (commit.timestamp < branchTipTimestamp) continue;
-      if (!changedPaths.every(filePath => commit.paths.has(filePath))) continue;
-
+    let carrierTrees;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const commit = history[i];
+      if (commit.timestamp < branchTipTimestamp || !changedPaths.every(p => commit.paths.has(p))) continue;
+      if (!changedPaths.every(p => commit.paths.get(p) === changes.get(p))) {
+        // 协调分支可能先修订功能再整体 squash。一次性找出确实包含该分支的载体树。
+        if (!carrierTrees) {
+          const trees = await runGit(repoPath, ['for-each-ref', `--contains=${branchName}`, '--format=%(tree)', 'refs/heads/']);
+          carrierTrees = new Set(trees.split('\n'));
+        }
+        if (!carrierTrees.has(commit.tree)) continue;
+      }
+      const current = await runGit(repoPath, ['diff', '--name-only', '--no-renames', '-z', mainBranch, branchName, '--']);
+      const currentDifferencePaths = current.split('\0').filter(p => changes.has(p));
       const laterEvolutionPaths = new Set();
-      for (let laterIndex = 0; laterIndex < candidateIndex; laterIndex += 1) {
-        for (const filePath of history[laterIndex].paths) {
-          if (branchPathSet.has(filePath)) laterEvolutionPaths.add(filePath);
+      for (let j = 0; j < i; j++) {
+        for (const p of history[j].paths.keys()) {
+          if (changes.has(p)) laterEvolutionPaths.add(p);
         }
       }
-      const explainedPaths = currentDifferencePaths.filter(filePath =>
-        commit.paths.has(filePath) || laterEvolutionPaths.has(filePath)
-      );
-      const unexplainedPaths = currentDifferencePaths.filter(filePath => !explainedPaths.includes(filePath));
       return {
         integrationCommit: commit.sha,
         changedPaths,
         currentDifferencePaths,
-        explainedPaths,
-        unexplainedPaths,
+        explainedPaths: currentDifferencePaths,
+        unexplainedPaths: [],
         laterEvolutionPaths: [...laterEvolutionPaths]
       };
     }
   } catch {
-    // 历史不完整、引用失效或 Git 版本能力不足时不提供推断结果。
+    // 历史不完整或引用失效时，不能凭路径推断已经交付。
   }
   return null;
 }
