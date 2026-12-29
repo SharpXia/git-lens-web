@@ -17,7 +17,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isGitRepo, getWorktrees, detectMainBranch } from './git-inspector.js';
+import { isGitRepo, readWorktreeList, detectMainBranch, getComparisonContext, verifyCleanupCandidate } from './git-inspector.js';
 
 const exec = promisify(execFile);
 
@@ -209,7 +209,7 @@ async function resolveWorktree(repoPath, worktreePath) {
   } catch {
     throw httpError('指定的工作区路径不存在', 404);
   }
-  const worktrees = await getWorktrees(repoPath);
+  const worktrees = await readWorktreeList(repoPath);
   const targetReal = await toRealPathSafe(worktreePath);
   const entries = await Promise.all(worktrees.map(async wt => ({ wt, realPath: await toRealPathSafe(wt.path) })));
   const target = entries.find(entry => entry.realPath === targetReal)?.wt;
@@ -507,7 +507,7 @@ export async function listRemoteBranches(repoPath) {
     .filter(ref => /^refs\/remotes\/[^/]+\/.+/.test(ref.refname) && !/\/HEAD$/.test(ref.refname));
 
   // 本地分支头 SHA 清单，用于计算同名分支的领先/落后
-  const localOutput = await runGit(normalizedRepo, ['for-each-ref', 'refs/heads', '--format=%(refname:short)%00%(objectname)%00']);
+  const localOutput = await runGit(normalizedRepo, ['for-each-ref', 'refs/heads', '--format=%(refname:strip=2)%00%(objectname)%00']);
   const localHeads = new Map(
     localOutput.split('\0\n').filter(Boolean).map(record => {
       const [name = '', sha = ''] = record.split('\0');
@@ -515,7 +515,7 @@ export async function listRemoteBranches(repoPath) {
     })
   );
 
-  const mainBranch = await detectMainBranch(normalizedRepo);
+  const { mainBranch, resolve } = await getComparisonContext(normalizedRepo);
   const lastFetchAt = await getLastFetchTime(normalizedRepo);
 
   // 每个远端只探测一次保护分支集合，供删除入口决定是否展示/放行
@@ -533,8 +533,10 @@ export async function listRemoteBranches(repoPath) {
 
     let ahead = null;
     let behind = null;
-    // 相对主干的统计经限流排队，避免分支数大时进程峰值失控
-    const vsMain = await branchStatLimiter(() => tryGit(normalizedRepo, ['rev-list', '--left-right', '--count', `${mainBranch}...${shortName}`]));
+    // 有同名本地分支时沿用其比较基准。纯远端引用没有本地创建记录，仍对比主干。
+    const localSha = localHeads.get(branch);
+    const base = localSha ? await branchStatLimiter(() => resolve(branch, localSha)) : { baseBranch: mainBranch };
+    const vsMain = await branchStatLimiter(() => tryGit(normalizedRepo, ['rev-list', '--left-right', '--count', `${base.baseHead || `refs/heads/${base.baseBranch}`}...${ref.objectname}`]));
     if (vsMain.ok) {
       const [behindCount = '0', aheadCount = '0'] = vsMain.stdout.trim().split(/\s+/);
       ahead = Number(aheadCount) || 0;
@@ -542,9 +544,8 @@ export async function listRemoteBranches(repoPath) {
     }
 
     let local = null;
-    const localSha = localHeads.get(branch);
     if (localSha) {
-      const vsLocal = await branchStatLimiter(() => tryGit(normalizedRepo, ['rev-list', '--left-right', '--count', `${branch}...${shortName}`]));
+      const vsLocal = await branchStatLimiter(() => tryGit(normalizedRepo, ['rev-list', '--left-right', '--count', `${localSha}...${ref.objectname}`]));
       if (vsLocal.ok) {
         const [localAhead = '0', localBehind = '0'] = vsLocal.stdout.trim().split(/\s+/);
         local = { ahead: Number(localAhead) || 0, behind: Number(localBehind) || 0, sha: localSha };
@@ -555,6 +556,8 @@ export async function listRemoteBranches(repoPath) {
 
     return {
       name: shortName,
+      baseBranch: base.baseBranch,
+      baseUncertain: Boolean(base.baseUncertain),
       remote,
       branch,
       sha: ref.objectname,
@@ -629,8 +632,8 @@ export async function deleteRemoteBranch({ repoPath, ref }) {
 /**
  * 列出本地分支及每条的检出/合入状态。
  *
- * 每条返回：分支名、HEAD 提交元信息、upstream 跟踪分支、相对主干的 ahead/behind
- * （ahead = 分支独有提交数，为 0 即已合入主干）、是否主分支，以及检出该分支的
+ * 每条返回分支名、HEAD 提交元信息、upstream 跟踪分支、相对所属基准的 ahead/behind
+ * （ahead 为相对基准的独有提交数）、是否主分支，以及检出该分支的
  * 工作区信息（git 不允许两个工作区共享分支，有工作区占用时删除会被拒绝）。
  * @param {string} repoPath - 仓库路径
  * @returns {Promise<{mainBranch: string, branches: Array<object>}>}
@@ -640,7 +643,7 @@ export async function listLocalBranches(repoPath) {
 
   // upstream:short 为空时该字段输出空串，调用方归一为 null。
   // 字段用 NUL 分隔以兼容包含 '|' 的合法分支名（记录边界为 "\0\n"）
-  const refFormat = '%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)%00%(authorname)%00%(contents:subject)%00%(upstream:short)%00';
+  const refFormat = '%(refname:strip=2)%00%(objectname)%00%(committerdate:iso-strict)%00%(authorname)%00%(contents:subject)%00%(upstream:short)%00';
   const refOutput = await runGit(normalizedRepo, ['for-each-ref', 'refs/heads', `--format=${refFormat}`, '--sort=-committerdate']);
   const rawRefs = refOutput.split('\0\n').filter(Boolean)
     .map(record => {
@@ -648,10 +651,9 @@ export async function listLocalBranches(repoPath) {
       return { name, sha: objectname, committerdate, authorname, subject, upstream };
     });
 
-  const mainBranch = await detectMainBranch(normalizedRepo);
+  const { mainBranch, worktrees, resolve } = await getComparisonContext(normalizedRepo);
 
   // 分支 → 检出它的工作区映射（detached HEAD 工作区 branch 为空不入映射）
-  const worktrees = await getWorktrees(normalizedRepo);
   const holderByBranch = new Map();
   worktrees.forEach(wt => {
     if (wt.branch && wt.existsOnDisk !== false && wt.isPrunable !== true) {
@@ -662,8 +664,8 @@ export async function listLocalBranches(repoPath) {
   const branches = await Promise.all(rawRefs.map(async (ref) => {
     let ahead = null;
     let behind = null;
-    // 相对主干的统计经限流排队，避免分支数大时进程峰值失控
-    const vsMain = await branchStatLimiter(() => tryGit(normalizedRepo, ['rev-list', '--left-right', '--count', `${mainBranch}...${ref.name}`]));
+    const base = await branchStatLimiter(() => resolve(ref.name, ref.sha));
+    const vsMain = await branchStatLimiter(() => tryGit(normalizedRepo, ['rev-list', '--left-right', '--count', `${base.baseHead || `refs/heads/${base.baseBranch}`}...${ref.sha}`]));
     if (vsMain.ok) {
       const [behindCount = '0', aheadCount = '0'] = vsMain.stdout.trim().split(/\s+/);
       ahead = Number(aheadCount) || 0;
@@ -678,9 +680,11 @@ export async function listLocalBranches(repoPath) {
       subject: ref.subject,
       upstream: ref.upstream || null,
       isMain: ref.name === mainBranch,
+      ...base,
       ahead,
       behind,
-      mergedIntoMain: ahead === 0,
+      mergedIntoBase: !base.baseUncertain && ahead === 0,
+      mergedIntoMain: !base.baseUncertain && ahead === 0,
       worktree: holder ? { path: holder.path, isMain: !!holder.isMain } : null
     };
   }));
@@ -689,24 +693,25 @@ export async function listLocalBranches(repoPath) {
 }
 
 /**
- * 删除本地分支（git branch -d / -D）。
+ * 删除本地分支，只以确认过的基准和提交为准。
  *
  * 三重保护：
  *  1. 主分支不可删除；
  *  2. 正被任何工作区检出的分支不可删除（需先切换或移除对应工作区）；
- *  3. 非强制模式下有未合入主干提交的分支拒绝删除（409 引导二次确认）。
+ *  3. 非强制模式下有未合入基准提交的分支拒绝删除（409 引导二次确认）。
  * force=true 时跳过合入检查直接 -D 强删，由前端 confirm 二次确认后传入。
  * @param {object} params
  * @param {string} params.repoPath - 仓库路径
  * @param {string} params.branch - 本地分支名
  * @param {boolean} [params.force] - true 时强制删除未合入分支
+ * @param {object} [params.expected] - 用户确认前的基准和分支版本
  * @returns {Promise<{ok: boolean, branch: string}>}
  */
-export async function deleteLocalBranch({ repoPath, branch, force = false }) {
+export async function deleteLocalBranch({ repoPath, branch, force = false, expected }) {
   const normalizedRepo = await resolveRepoPath(repoPath);
   await validateRefFormat(branch, '分支名', normalizedRepo);
 
-  const mainBranch = await detectMainBranch(normalizedRepo);
+  const { mainBranch, worktrees, resolve } = await getComparisonContext(normalizedRepo);
   if (branch === mainBranch) {
     throw httpError(`「${branch}」是主分支，不允许删除`, 409);
   }
@@ -715,25 +720,30 @@ export async function deleteLocalBranch({ repoPath, branch, force = false }) {
     throw httpError(`本地分支「${branch}」不存在`, 404);
   }
   // git 本身会拒绝删除被检出的分支，这里前置给出更明确的操作指引
-  const worktrees = await getWorktrees(normalizedRepo);
   const holder = worktrees.find(wt => wt.branch === branch);
   if (holder) {
     throw httpError(`分支「${branch}」正被工作区检出（${holder.path}），请先切换该工作区的分支或移除工作区后再删除`, 409);
   }
 
-  if (!force) {
-    // -d 的安全语义前置显式化：未合入主干时引导用户走强删确认，而不是静默失败
-    const branchSha = (await tryGit(normalizedRepo, ['rev-parse', '--verify', `refs/heads/${branch}^{commit}`])).stdout.trim();
-    const mainSha = (await tryGit(normalizedRepo, ['rev-parse', '--verify', `refs/heads/${mainBranch}^{commit}`])).stdout.trim();
-    if (branchSha && mainSha) {
-      const merged = await tryGit(normalizedRepo, ['merge-base', '--is-ancestor', branchSha, mainSha]);
+  if (!force || expected) {
+    const head = await runGit(normalizedRepo, ['rev-parse', '--verify', `refs/heads/${branch}`]);
+    const { baseBranch, baseHead, baseUncertain } = await resolve(branch, head);
+    if ((!force && (!baseHead || baseUncertain)) || (expected && (expected.head !== head
+      || expected.baseBranch !== baseBranch || expected.baseHead !== baseHead || Boolean(expected.baseUncertain) !== baseUncertain))) {
+      throw httpError('分支或比较基准已变化，或尚未确认归属，请刷新后再试', 409);
+    }
+    if (!force) {
+      const merged = await tryGit(normalizedRepo, ['merge-base', '--is-ancestor', head, baseHead]);
       if (!merged.ok) {
-        throw httpError(`分支「${branch}」有未合入主干的提交，普通删除会丢失这些提交；已确认要丢弃请使用强制删除`, 409);
+        const label = baseBranch === mainBranch ? '主干' : `基准「${baseBranch}」`;
+        throw httpError(`「${branch}」有未合入${label}的提交，普通删除会丢失这些提交。已确认要丢弃请使用强制删除`, 409);
       }
     }
+    await verifyCleanupCandidate(normalizedRepo, { name: branch, head, baseBranch, baseHead, baseUncertain }, { manual: force });
   }
 
-  const deleteResult = await tryGit(normalizedRepo, ['branch', force ? '-D' : '-d', branch]);
+  // Git -d 固定参考 upstream/HEAD，无法指定刚刚核验过的另一个版本基准。
+  const deleteResult = await tryGit(normalizedRepo, ['branch', '-D', '--', branch]);
   if (!deleteResult.ok) {
     throw httpError(`删除本地分支失败：${summarizeGitFailure(deleteResult.stderr || deleteResult.stdout)}`, 409);
   }
@@ -849,7 +859,7 @@ export async function checkoutBranch({ repoPath, worktreePath, refType, ref, loc
     }
     // git 会拒绝在同一仓库的两个工作区检出同一分支，这里前置给出更明确的指引。
     // realpath 比对需异步完成，先并发解析全部工作区路径再做同步查找
-    const worktrees = await getWorktrees(normalizedRepo);
+    const worktrees = await readWorktreeList(normalizedRepo);
     const selfReal = await toRealPathSafe(wtPath);
     const holderEntries = await Promise.all(
       worktrees.map(async wt => ({ wt, realPath: await toRealPathSafe(wt.path) }))

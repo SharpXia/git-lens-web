@@ -253,6 +253,17 @@ h1 svg, .panel-header h2 svg, .commits-drawer-header h3 svg,
   gap: 8px;
   margin: -8px 0 20px;
 }
+.overview-base-filter:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.overview-base-filter select {
+  max-width: min(32vw, 340px);
+}
 select, button, input {
   background: var(--card-bg);
   border: 1px solid var(--border);
@@ -603,14 +614,43 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
+  max-width: 100%;
   gap: 6px;
 }
 .item-tags .badge {
-  max-width: 380px;
+  max-width: min(100%, 380px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.item-base {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.item-base select {
+  max-width: min(100%, 320px);
+  min-width: 0;
+  padding: 0 6px;
+  height: var(--h-control-sm);
+  font-size: 12px;
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  border-color: var(--accent-border-soft);
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.item-base .base-pending { color: var(--warning); }
+.list-item[data-is-base="true"] .item-name > span:first-child { color: var(--success); }
+.wt-base-toggle {
+  height: var(--h-lock);
+  cursor: pointer;
+}
+.wt-base-toggle::after { content: '⌄'; }
+.wt-base-toggle:hover { border-color: currentColor; }
 .item-path-box {
   display: inline-flex;
   align-items: center;
@@ -631,6 +671,8 @@ button:disabled {
   user-select: all;
 }
 .copy-path-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
   background: transparent;
   border: none;
   padding: 2px 4px;
@@ -647,6 +689,7 @@ button:disabled {
   border: none;
 }
 .item-desc {
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.4;

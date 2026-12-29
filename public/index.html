@@ -120,7 +120,10 @@
   <!-- TAB 1: 仓库透视与管理面板 -->
   <div id="viewOverview">
     <div class="cleanup-toolbar" aria-label="仓库清理操作">
-      <button id="pruneBtn" class="btn-outline" type="button" title="清理已经失联的 Worktree 引用">Prune 无效引用</button>
+      <label id="baseFilterLabel" class="overview-base-filter" hidden>比较基准
+        <select id="baseFilter" aria-label="按基准筛选工作区和本地分支"></select>
+      </label>
+      <button id="pruneBtn" class="btn-outline" type="button" title="清理整个仓库已失联的 Worktree 引用，不受基准筛选影响">Prune 无效引用</button>
       <button id="cleanupWorktreesBtn" class="btn-outline" type="button" data-action="cleanup-worktrees">移除已同步 Worktree</button>
       <button id="cleanupBranchesBtn" class="btn-outline" type="button" data-action="cleanup-branches">删除无效分支</button>
     </div>
@@ -138,7 +141,7 @@
         <div id="mTotalBr" class="metric-val">0</div>
       </div>
       <div class="metric-card">
-        <div class="metric-title">冗余 / 过期分支</div>
+        <div class="metric-title">可清理 / 过期分支</div>
         <div id="mRedundantBr" class="metric-val" style="color: var(--warning);">0</div>
       </div>
     </div>
@@ -297,12 +300,12 @@
         <select id="localBranchSortSelect" class="picker-select remote-sort-select" aria-label="本地分支排序方式" title="列表排序方式">
           <option value="recent">按最近提交</option>
           <option value="name">按名称</option>
-          <option value="ahead">按领先主干</option>
+          <option value="ahead">按领先基准</option>
         </select>
         <input id="localBranchFilterInput" class="remote-filter-input" type="search" placeholder="过滤本地分支..." aria-label="过滤本地分支" autocomplete="off">
         <span id="localBranchCount" class="badge">0 个</span>
       </div>
-      <div class="remote-list-tip">可将本地分支检出到任选工作区；未被检出且已合入主干的分支可安全删除，未合入分支需二次确认强删。</div>
+      <div class="remote-list-tip">未检出且已合入所属基准的分支可安全删除。未合入或基准待确认时，强制删除需二次确认。</div>
       <div id="localBranchList">
         <div class="loading">加载中...</div>
       </div>
@@ -314,7 +317,7 @@
         <select id="remoteBranchSortSelect" class="picker-select remote-sort-select" aria-label="远端分支排序方式" title="列表排序方式">
           <option value="recent">按最近提交</option>
           <option value="name">按名称</option>
-          <option value="ahead">按领先主干</option>
+          <option value="ahead">按领先基准</option>
         </select>
         <input id="remoteBranchFilterInput" class="remote-filter-input" type="search" placeholder="过滤远端分支..." aria-label="过滤远端分支" autocomplete="off">
         <span id="remoteBranchCount" class="badge">0 个</span>
@@ -537,7 +540,7 @@
         <div class="mr-form-group" id="createWtNewGroup" style="display: none;">
           <label for="createWtNewBranchInput">新建分支名</label>
           <input id="createWtNewBranchInput" class="mr-form-input" type="text" placeholder="例如：feature/new-thing" maxlength="200" autocomplete="off">
-          <label for="createWtStartPointSelect" style="margin-top: 8px;">起点（缺省为当前 HEAD）</label>
+          <label for="createWtStartPointSelect" style="margin-top: 8px;">起点（可选择版本基准或当前 HEAD）</label>
           <select id="createWtStartPointSelect" class="picker-select"></select>
           <div class="remote-modal-hint">起点选远端分支时自动建立 upstream；起点是本仓库快照，创建后请按需 fetch 更新。</div>
         </div>

@@ -8,9 +8,12 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   isGitRepo,
-  getWorktrees,
-  getBranches,
+  readWorktreeList,
+  inspectRepository,
+  setBranchBase,
+  setWorktreeBase,
   getCleanupCandidates,
+  verifyCleanupCandidate,
   deleteBranch,
   removeWorktree,
   pruneWorktrees,
@@ -34,8 +37,6 @@ import {
   getStashList,
   stashAction,
   getRefDiff,
-  annotateWorktreesFromBranches,
-  annotateDeliveredViaWorktrees,
   configureGitPath as configureInspectorGitPath,
   getGitDiagnostics
 } from './git-inspector.js';
@@ -156,6 +157,16 @@ async function getComparablePath(targetPath) {
   }
 }
 
+/** 确认框打开后基准可能发生变化，不能静默用另一个版本的结论替换用户看到的预览。 */
+function matchesCleanupPreview(candidate, preview) {
+  if (!candidate) return false;
+  // 兼容仅传路径或名称的旧入口，它们仍需通过服务端重新计算与逐项校验。
+  if (preview === undefined) return true;
+  return Array.isArray(preview) && preview.some(item => item && item.path === candidate.path
+    && item.name === candidate.name && item.branch === candidate.branch && item.head === candidate.head
+    && item.baseBranch === candidate.baseBranch && item.baseHead === candidate.baseHead);
+}
+
 /**
  * 移除 Worktree 后可选删除它的绑定分支，供单项与批量入口复用。
  * 删除分支前再次核对绑定关系，避免页面数据过期时删除其它分支。
@@ -165,11 +176,17 @@ async function getComparablePath(targetPath) {
  * @param {string|null} branchName - 绑定分支名
  * @param {boolean} shouldDeleteBranch - 是否连带删除绑定分支
  * @param {((realPath: string) => Promise<void>)|null} [onRemoved] - 移除成功后的清理回调（按移除前的 realpath 键）
+ * @param {object|null} [candidate] - 批量清理的当前候选
+ * @param {object|null} [expected] - 用户单独确认的工作区快照
  */
-async function removeWorktreeWithBranch(repoPath, worktreePath, force, branchName, shouldDeleteBranch, onRemoved = null) {
-  if (shouldDeleteBranch) {
-    if (!branchName) throw new Error('缺少待删除的绑定分支');
-    const worktrees = await getWorktrees(repoPath);
+async function removeWorktreeWithBranch(repoPath, worktreePath, force, branchName, shouldDeleteBranch, onRemoved = null, candidate = null, expected = null) {
+  if (candidate) {
+    await verifyCleanupCandidate(repoPath, candidate);
+  } else if (expected) {
+    const snapshot = { ...expected, name: null, branch: branchName || '', path: worktreePath };
+    await verifyCleanupCandidate(repoPath, snapshot, { manual: true });
+  } else {
+    const worktrees = await readWorktreeList(repoPath);
     const comparableWorktreePath = await getComparablePath(worktreePath);
     let boundWorktree = null;
     for (const worktree of worktrees) {
@@ -178,7 +195,10 @@ async function removeWorktreeWithBranch(repoPath, worktreePath, force, branchNam
         break;
       }
     }
-    if (!boundWorktree || boundWorktree.isMain || boundWorktree.branch !== branchName) {
+    if (!boundWorktree || boundWorktree.isMain || boundWorktree.isLocked) {
+      throw new Error('主工作区、已加锁或未登记的工作区不能移除');
+    }
+    if (shouldDeleteBranch && (!branchName || boundWorktree.branch !== branchName)) {
       throw new Error('只能删除与该 Worktree 强绑定的非主分支');
     }
   }
@@ -197,7 +217,7 @@ async function removeWorktreeWithBranch(repoPath, worktreePath, force, branchNam
   let branchDeleteError = null;
   if (shouldDeleteBranch && result.removed) {
     try {
-      const branchResult = await deleteBranch(repoPath, branchName, true);
+      const branchResult = await deleteBranch(repoPath, branchName, true, candidate || expected);
       branchDeleted = branchResult.deleted;
       if (!branchDeleted) branchDeleteError = '分支删除后仍然存在';
     } catch (err) {
@@ -828,10 +848,7 @@ export function createGitLensServer(options) {
           return sendJson(res, 400, { ok: false, error: 'Path is not a valid git repository' });
         }
 
-        const [worktrees, branchData] = await Promise.all([
-          getWorktrees(repoPath),
-          getBranches(repoPath)
-        ]);
+        const { worktrees, branches, mainBranch } = await inspectRepository(repoPath);
 
         // 工作区别名注入（worktree-meta.json 以 realpath 为键，逐个归一后匹配）
         const worktreeMetaMap = await readWorktreeMeta();
@@ -842,27 +859,23 @@ export function createGitLensServer(options) {
           }));
         }
 
-        // 传递吸收判定收尾：worktree 自身的四方判定没有全局分支视图。
-        // 先同步分支侧结论（含历史整合推断覆盖的场景），再对 worktree 直接探测载体——
-        // squash/PR 合并后的开发分支在分支面板常已显示合入，worktree 面板却仍显示领先
-        annotateWorktreesFromBranches(worktrees, branchData.branches);
-        await annotateDeliveredViaWorktrees(repoPath, worktrees, branchData.branches);
-
-        const staleWorktrees = worktrees.filter(w => !w.isMain && (!w.existsOnDisk || w.isPrunable));
-        const redundantBranches = branchData.branches.filter(b => b.redundancyReason);
+        const staleWorktrees = worktrees.filter(w => !w.isMain && !w.isLocked && (!w.existsOnDisk || w.isPrunable));
+        const redundantBranches = branches.filter(b => b.redundancyReason);
 
         return sendJson(res, 200, {
           ok: true,
           repoPath,
-          mainBranch: branchData.mainBranch,
+          mainBranch,
           summary: {
             totalWorktrees: worktrees.length,
+            cleanableWorktreesCount: worktrees.filter(w => w.isSafeToRemove).length,
             staleWorktreesCount: staleWorktrees.length,
-            totalBranches: branchData.branches.length,
+            cleanableBranchesCount: branches.filter(b => b.isSafeToDelete).length,
+            totalBranches: branches.length,
             redundantBranchesCount: redundantBranches.length
           },
           worktrees,
-          branches: branchData.branches
+          branches
         });
       }
 
@@ -934,26 +947,36 @@ export function createGitLensServer(options) {
         return sendJson(res, 200, { ok: true, directory });
       }
 
+      if (pathname === '/api/worktree-base' && req.method === 'POST') {
+        return sendJson(res, 200, await setWorktreeBase(await readJson()));
+      }
+
+      // 基准选择按本地分支保存，同一仓库从任一工作区进入都能复用。
+      if (pathname === '/api/branch-base' && req.method === 'POST') {
+        const { repoPath, branch, baseBranch } = await readJson();
+        return sendJson(res, 200, await setBranchBase({ repoPath, branch, baseBranch }));
+      }
+
       // 3. API: 清理分支 (精细化判定，返回单项删除状态)
       if (pathname === '/api/delete-branch' && req.method === 'POST') {
-        const { repoPath, branchName, force } = await readJson();
+        const { repoPath, branchName, force, expected } = await readJson();
         if (!repoPath || !branchName) throw new Error('Missing repoPath or branchName');
-        const result = await deleteBranch(repoPath, branchName, force);
+        const result = await deleteBranch(repoPath, branchName, force === true, expected);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, ...result }));
       }
 
       // 4. API: 移除 Worktree (精细化判定，返回单项移除状态)
       if (pathname === '/api/remove-worktree' && req.method === 'POST') {
-        const { repoPath, worktreePath, force, branchName, deleteBranch: shouldDeleteBranch } = await readJson();
+        const { repoPath, worktreePath, force, branchName, deleteBranch: shouldDeleteBranch, expected } = await readJson();
         if (!repoPath || !worktreePath) throw new Error('Missing repoPath or worktreePath');
         let result;
         try {
           result = await removeWorktreeWithBranch(
-            repoPath, worktreePath, force, branchName, shouldDeleteBranch, clearWorktreeNameByKey
+            repoPath, worktreePath, force === true, branchName, shouldDeleteBranch === true, clearWorktreeNameByKey, null, expected
           );
         } catch (err) {
-          return sendJson(res, 400, { ok: false, error: err.message });
+          return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, ...result }));
@@ -971,7 +994,7 @@ export function createGitLensServer(options) {
 
       // 4.2 执行前重新核验每个候选；只处理用户在预览中确认的路径。
       if (pathname === '/api/cleanup-synced-worktrees' && req.method === 'POST') {
-        const { repoPath, paths, deleteBoundBranches } = await readJson();
+        const { repoPath, paths, deleteBoundBranches, preview } = await readJson();
         if (!repoPath || !(await isGitRepo(repoPath)) || !Array.isArray(paths)
           || paths.length > 100 || paths.some(item => typeof item !== 'string' || !path.isAbsolute(item))) {
           return sendJson(res, 400, { ok: false, error: '清理参数无效' });
@@ -988,13 +1011,13 @@ export function createGitLensServer(options) {
                 break;
               }
             }
-            if (!candidate) {
+            if (!matchesCleanupPreview(candidate, preview)) {
               results.push({ path: worktreePath, removed: false, error: '状态已变化，不再符合安全清理条件' });
               continue;
             }
             const result = await removeWorktreeWithBranch(
-              repoPath, candidate.path, false, candidate.branch, Boolean(deleteBoundBranches),
-              clearWorktreeNameByKey
+              repoPath, candidate.path, false, candidate.branch, deleteBoundBranches === true && Boolean(candidate.branch),
+              clearWorktreeNameByKey, candidate
             );
             results.push({ path: worktreePath, ...result });
           } catch (err) {
@@ -1006,7 +1029,7 @@ export function createGitLensServer(options) {
 
       // 4.3 分支批量清理只接受预览中的名称，并逐项重新核验绑定与合入状态。
       if (pathname === '/api/cleanup-redundant-branches' && req.method === 'POST') {
-        const { repoPath, names } = await readJson();
+        const { repoPath, names, preview } = await readJson();
         if (!repoPath || !(await isGitRepo(repoPath)) || !Array.isArray(names)
           || names.length > 100 || names.some(item => typeof item !== 'string' || !item.trim())) {
           return sendJson(res, 400, { ok: false, error: '清理参数无效' });
@@ -1016,11 +1039,11 @@ export function createGitLensServer(options) {
         for (const branchName of new Set(names)) {
           try {
             const candidate = current.branches.find(item => item.name === branchName);
-            if (!candidate) {
+            if (!matchesCleanupPreview(candidate, preview)) {
               results.push({ name: branchName, deleted: false, error: '状态已变化，不再符合安全清理条件' });
               continue;
             }
-            const result = await deleteBranch(repoPath, branchName, true);
+            const result = await deleteBranch(repoPath, branchName, true, candidate);
             results.push({ name: branchName, ...result });
           } catch (err) {
             results.push({ name: branchName, deleted: false, error: err.message });
@@ -1502,9 +1525,9 @@ export function createGitLensServer(options) {
 
       // 13.12 删除本地分支（主分支/被检出/未合入三重保护；force 为强删二次确认）
       if (pathname === '/api/delete-local-branch' && req.method === 'POST') {
-        const { repoPath, branch, force } = await readJson();
+        const { repoPath, branch, force, expected } = await readJson();
         try {
-          const result = await deleteLocalBranch({ repoPath, branch, force: force === true });
+          const result = await deleteLocalBranch({ repoPath, branch, force: force === true, expected });
           return sendJson(res, 200, result);
         } catch (err) {
           const status = err.statusCode || 500;
@@ -1558,7 +1581,7 @@ export function createGitLensServer(options) {
           return sendJson(res, 400, { ok: false, error: '仓库路径无效' });
         }
         const allMeta = await readWorktreeMeta();
-        const worktrees = await getWorktrees(repoPath);
+        const worktrees = await readWorktreeList(repoPath);
         const meta = {};
         await Promise.all(worktrees.map(async (wt) => {
           const real = await fs.realpath(wt.path).catch(() => path.resolve(wt.path));
@@ -1578,7 +1601,7 @@ export function createGitLensServer(options) {
         }
         // 目标必须是本仓库的在册 worktree，防止借元数据接口给任意路径写文件。
         // realpath 归一后比对（/tmp 与 /private/tmp 这类符号链接别名视为同一路径）
-        const worktrees = await getWorktrees(repoPath);
+        const worktrees = await readWorktreeList(repoPath);
         const targetReal = await fs.realpath(worktreePath).catch(() => path.resolve(worktreePath));
         const registered = await Promise.all(
           worktrees.map(async (wt) => fs.realpath(wt.path).catch(() => path.resolve(wt.path)))
@@ -1620,7 +1643,7 @@ export function createGitLensServer(options) {
           return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
         }
         // 别名元数据以 realpath 为键，迁移前先取旧键
-        const worktreesBefore = await getWorktrees(repoPath);
+        const worktreesBefore = await readWorktreeList(repoPath);
         const oldReal = await fs.realpath(worktreePath).catch(() => path.resolve(worktreePath));
         const isRegistered = await Promise.all(
           worktreesBefore.map(async (wt) => fs.realpath(wt.path).catch(() => path.resolve(wt.path)))

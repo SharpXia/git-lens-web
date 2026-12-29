@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { canUseAsBase, createBaseResolver } from './worktree-bases.js';
 
 const exec = promisify(execFile);
 
@@ -88,6 +89,7 @@ function runGitResult(cwd, args) {
     execFile(gitExecutable, args, { cwd, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       resolve({
         ok: !err,
+        code: err?.code ?? 0,
         stdout: stdout || '',
         stderr: stderr || ''
       });
@@ -239,58 +241,46 @@ export async function isGitRepo(targetPath) {
 }
 
 /**
- * 检查指定分支是否存在于本地
+ * 检查本地引用，避免其它工作区检出的分支在 git branch 输出里带有加号前缀。
+ * @param {string} repoPath - 仓库路径
+ * @param {string} branchName - 完整本地分支名
+ * @returns {Promise<boolean>} 分支是否存在
  */
 export async function checkBranchExists(repoPath, branchName) {
-  try {
-    const branches = await runGit(repoPath, ['branch', '--list', branchName]);
-    const list = branches.split('\n').map(b => b.replace('*', '').trim()).filter(Boolean);
-    return list.includes(branchName);
-  } catch {
-    return false;
-  }
+  return (await runGitResult(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`])).ok;
 }
 
 /**
- * 检查指定 Worktree 是否仍登记在仓库中
+ * 检查指定工作区是否仍登记在仓库中。
+ * @param {string} repoPath - 仓库路径
+ * @param {string} worktreePath - 工作区目录
+ * @returns {Promise<boolean>} 是否仍有登记
  */
 export async function checkWorktreeExists(repoPath, worktreePath) {
-  try {
-    const output = await runGit(repoPath, ['worktree', 'list', '--porcelain']);
-    const lines = output.split('\n');
-    const targetNorm = path.resolve(worktreePath);
-    for (const line of lines) {
-      if (line.startsWith('worktree ')) {
-        const p = path.resolve(line.slice(9).trim());
-        if (p === targetNorm) return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  const worktrees = await readWorktreeList(repoPath);
+  const paths = await Promise.all(worktrees.map(wt => toRealPathSafe(wt.path)));
+  return paths.includes(await toRealPathSafe(worktreePath));
 }
 
 /**
- * 获取 Worktrees 详情列表
+ * 只读取登记信息，供基准推断、路径校验和显式 Diff 使用，避免反复扫描所有工作区。
+ * @param {string} repoPath - 仓库中的任意工作区路径
+ * @returns {Promise<Array<object>>} 按 Git 原顺序排列的工作区
  */
-export async function getWorktrees(repoPath) {
-  const output = await runGit(repoPath, ['worktree', 'list', '--porcelain']);
-  if (!output) return [];
-
-  const lines = output.split('\n');
+export async function readWorktreeList(repoPath) {
+  // -z 保留路径中的空白与换行，也避免锁理由被 Git 转成带转义的字符串。
+  const output = await runGit(repoPath, ['worktree', 'list', '--porcelain', '-z']);
   const worktrees = [];
-  let current = {};
-
-  for (const line of lines) {
+  let current;
+  for (const line of output.split('\0')) {
     if (line.startsWith('worktree ')) {
-      if (current.path) worktrees.push(current);
-      current = { path: line.slice(9).trim(), isMain: false, isLocked: false };
+      current = { path: line.slice(9), isMain: worktrees.length === 0, isLocked: false };
+      worktrees.push(current);
     } else if (line.startsWith('HEAD ')) {
-      current.head = line.slice(5).trim();
+      current.head = line.slice(5);
     } else if (line.startsWith('branch ')) {
-      current.branch = line.slice(7).replace('refs/heads/', '').trim();
-    } else if (line.startsWith('bare')) {
+      current.branch = line.slice(7).replace(/^refs\/heads\//, '');
+    } else if (line === 'bare') {
       current.bare = true;
     } else if (line.startsWith('locked')) {
       current.isLocked = true;
@@ -298,97 +288,199 @@ export async function getWorktrees(repoPath) {
       current.isPrunable = true;
     }
   }
-  if (current.path) worktrees.push(current);
-
-  // 第一条通常为主工作区
-  if (worktrees.length > 0) {
-    worktrees[0].isMain = true;
-  }
-
-  for (const wt of worktrees) {
+  await Promise.all(worktrees.map(async wt => {
     const stat = await fs.stat(wt.path).catch(() => null);
     wt.existsOnDisk = stat?.isDirectory() ?? false;
-    if (!wt.existsOnDisk) continue;
-    wt.mtime = stat.mtime;
+    if (wt.existsOnDisk) wt.mtime = stat.mtime;
+  }));
+  return worktrees;
+}
 
-    // Git 用全零 HEAD 表示尚无首个提交。提交信息不可用时仍可读取工作区状态。
-    if (!/^0+$/.test(wt.head ?? '')) {
-      // 用 NUL 分隔，作者名或标题里的 | 不会截断字段。
-      const log = await runGit(wt.path, ['log', '-1', '--format=%cr%x00%an%x00%s']).catch(() => '');
-      if (log) {
-        const [relativeTime, author, subject] = log.split('\0');
-        wt.lastCommit = { relativeTime, author, subject };
-      }
+/** 配置仅在用户手动修改时写入。Git 删除、重命名分支时会一起维护该配置段。 */
+async function readBaseSettings(repoPath) {
+  const config = await runGitResult(repoPath, ['config', '--local', '-z', '--get-regexp', '^branch\\..*\\.gitlens(base|useasbase)$']);
+  if (!config.ok && config.code !== 1) throw new Error('无法读取分支的本地比较基准配置');
+  const overrides = new Map();
+  const disabled = new Set();
+  for (const record of config.stdout.split('\0')) {
+    const split = record.indexOf('\n');
+    if (split < 0) continue;
+    const key = record.slice(0, split);
+    const value = record.slice(split + 1);
+    const branch = key.slice('branch.'.length, key.lastIndexOf('.'));
+    if (key.endsWith('.gitlensbase')) overrides.set(branch, value);
+    else if (value === 'false') disabled.add(branch);
+  }
+  return { overrides, disabled };
+}
+
+async function writeBaseSetting(repoPath, key, value) {
+  const args = value ? ['--replace-all', key, value] : ['--unset-all', key];
+  const write = await runGitResult(repoPath, ['config', '--local', ...args]);
+  if (!write.ok && (value || write.code !== 5)) {
+    throw Object.assign(new Error(`无法保存本地比较基准：${write.stderr.trim()}`), { statusCode: 409 });
+  }
+}
+
+/**
+ * 同一轮检查内共用工作区、基准和比较结果。新一轮重新读锁、分支和配置，
+ * 以免用户在其它工具中切换版本后沿用旧结论。
+ * @param {string} repoPath - 仓库中的任意工作区路径
+ * @returns {Promise<object>} 当前登记信息、主分支、基准解析和比较方法
+ */
+export async function getComparisonContext(repoPath) {
+  const [worktrees, { overrides, disabled }] = await Promise.all([readWorktreeList(repoPath), readBaseSettings(repoPath)]);
+  for (const wt of worktrees) {
+    wt.baseDisabled = !wt.isMain && disabled.has(wt.branch);
+    wt.canToggleBase = !wt.isMain && canUseAsBase(wt);
+  }
+  const mainBranch = await detectMainBranch(repoPath, worktrees);
+  const defaultHead = worktrees[0]?.branch ? null
+    : await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${mainBranch}`]).catch(() => null);
+  const resolver = createBaseResolver({ worktrees, mainBranch, defaultHead, overrides, git: args => runGit(repoPath, args) });
+  const comparisons = new Map();
+  const historyCache = new Map();
+  function compare(baseBranch, ref) {
+    const key = `${baseBranch}\0${ref}`;
+    if (!comparisons.has(key)) {
+      comparisons.set(key, getUnifiedRefComparison(repoPath, baseBranch, ref, { includeHistorical: true, historyCache }));
     }
+    return comparisons.get(key);
+  }
+  return { ...resolver, worktrees, mainBranch, compare };
+}
 
-    // 查询失败时保留未知状态，批量清理只接受明确无修改的工作区。
-    const status = await runGit(wt.path, ['status', '--porcelain']).catch(() => null);
-    if (status !== null) {
-      wt.isDirty = status.length > 0;
-      wt.dirtyCount = status ? status.split('\n').filter(Boolean).length : 0;
+/**
+ * 为本地分支指定比较基准，空串恢复自动识别。只允许当前有效基准，防止旧页面
+ * 在解锁或换分支后写入一个已失效的选择。
+ * @param {{repoPath: string, branch: string, baseBranch: string}} params - 仓库、目标分支和基准
+ * @returns {Promise<object>} 更新成功的分支与选择
+ */
+export async function setBranchBase({ repoPath, branch, baseBranch }) {
+  if (typeof repoPath !== 'string' || !path.isAbsolute(repoPath) || !(await isGitRepo(repoPath))
+    || typeof branch !== 'string' || !branch || typeof baseBranch !== 'string' || /[\0\r\n]/.test(branch)) {
+    throw Object.assign(new Error('仓库路径或分支参数无效'), { statusCode: 400 });
+  }
+  const { bases, mainBranch } = await getComparisonContext(repoPath);
+  if (!(await runGitResult(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok) {
+    throw Object.assign(new Error('指定的本地分支不存在'), { statusCode: 404 });
+  }
+  if (branch === mainBranch || bases.some(wt => wt.branch === branch)) {
+    throw Object.assign(new Error('基准分支无需另设比较对象'), { statusCode: 409 });
+  }
+  if (baseBranch && !bases.some(wt => wt.branch === baseBranch)) {
+    throw Object.assign(new Error('所选基准已不可用，请刷新仓库状态'), { statusCode: 409 });
+  }
+  await writeBaseSetting(repoPath, `branch.${branch}.gitLensBase`, baseBranch);
+  return { ok: true, branch, baseBranch };
+}
+
+/**
+ * 锁定既能用于长期版本，也能单纯防止误删。切换基准身份不会修改 Git 锁及锁理由。
+ * @param {{repoPath: string, worktreePath: string, branch: string, enabled: boolean}} params - 当前绑定与期望身份
+ * @returns {Promise<object>} 已保存的基准身份
+ */
+export async function setWorktreeBase({ repoPath, worktreePath, branch, enabled }) {
+  if (typeof repoPath !== 'string' || !path.isAbsolute(repoPath) || !(await isGitRepo(repoPath))
+    || typeof worktreePath !== 'string' || !path.isAbsolute(worktreePath)
+    || typeof branch !== 'string' || !branch || typeof enabled !== 'boolean') {
+    throw Object.assign(new Error('工作区或基准参数无效'), { statusCode: 400 });
+  }
+  const target = await toRealPathSafe(worktreePath);
+  const wt = (await readWorktreeList(repoPath)).find(item => item.branch === branch);
+  if (!wt || wt.isMain || !canUseAsBase(wt) || await toRealPathSafe(wt.path) !== target) {
+    throw Object.assign(new Error('只能切换仍处于锁定状态且绑定该分支的附加工作区'), { statusCode: 409 });
+  }
+  await writeBaseSetting(repoPath, `branch.${branch}.gitLensUseAsBase`, enabled ? '' : 'false');
+  return { ok: true, branch, enabled };
+}
+
+/** 大仓库可能有数百条本地分支，限制同时启动的 Git 子进程数，并保留原列表顺序。 */
+async function mapGitItems(items, task) {
+  const results = new Array(items.length);
+  let index = 0;
+  await Promise.all(Array.from({ length: Math.min(6, items.length) }, async () => {
+    while (index < items.length) {
+      const i = index++;
+      results[i] = await task(items[i]);
+    }
+  }));
+  return results;
+}
+
+// 用户可能在普通 git status 中隐藏了未跟踪文件。清理必须始终计入这些文件和子模块改动。
+function readWorktreeChanges(worktreePath) {
+  return runGit(worktreePath, [
+    '--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'
+  ]);
+}
+
+async function loadWorktreeStatus(wt) {
+  if (!wt.existsOnDisk || wt.isPrunable || wt.bare) return;
+  // Git 用全零 HEAD 表示尚无首个提交。提交信息不可用时仍可读取工作区状态。
+  if (wt.head && !/^0+$/.test(wt.head)) {
+    const log = await runGit(wt.path, ['log', '-1', '--format=%cr%x00%an%x00%s']).catch(() => '');
+    if (log) {
+      const [relativeTime, author, subject] = log.split('\0');
+      wt.lastCommit = { relativeTime, author, subject };
     }
   }
-
-  // 并发检查每个分支与 Main 的提交历史及最终文件内容。
-  const mainWt = worktrees.find(w => w.isMain);
-  const mainRef = (mainWt && (mainWt.branch || mainWt.head)) || 'main';
-  let mainTree = null;
-  try {
-    mainTree = await runGit(repoPath, ['rev-parse', `${mainRef}^{tree}`]);
-  } catch {
-    // 主分支引用不可解析时，保留历史计数作为降级结果。
+  // 查询失败时保留未知状态，批量清理只接受明确无修改的工作区。
+  const status = await readWorktreeChanges(wt.path).catch(() => null);
+  if (status !== null) {
+    wt.isDirty = status.length > 0;
+    wt.dirtyCount = status ? status.split('\n').filter(Boolean).length : 0;
   }
+}
 
-  await Promise.all(worktrees.map(async (wt) => {
-    if (wt.isMain) {
-      wt.aheadCount = 0;
-      wt.historyAheadCount = 0;
-      wt.isContentEqualToMain = true;
-      wt.hasDiff = wt.isDirty;
-      return;
-    }
-    const targetRef = wt.branch || wt.head;
-    if (!targetRef) {
-      wt.aheadCount = 0;
-      wt.historyAheadCount = 0;
-      wt.hasDiff = wt.isDirty;
-      return;
-    }
-    const comparison = mainTree
-      ? await getUnifiedRefComparison(repoPath, mainRef, targetRef, { includeHistorical: true })
-      : null;
+/**
+ * 获取各工作区相对其基准的提交、内容与未提交状态。
+ * @param {string} repoPath - 仓库路径
+ * @param {object} [context] - 同一次检查的基准上下文
+ * @returns {Promise<Array<object>>} 工作区列表
+ */
+export async function getWorktrees(repoPath, context) {
+  const { worktrees, resolve, compare } = context || await getComparisonContext(repoPath);
+  await mapGitItems(worktrees, async wt => {
+    await loadWorktreeStatus(wt);
+    Object.assign(wt, await resolve(wt.branch, wt.head));
+    const isBase = wt.isMain || wt.isBase;
+    const targetRef = wt.head || wt.branch;
+    const comparison = !isBase && targetRef ? await compare(wt.baseHead || wt.baseBranch, targetRef) : null;
     wt.historyAheadCount = comparison?.historyAhead || 0;
     wt.historyBehindCount = comparison?.historyBehind || 0;
-    wt.isContentEqualToMain = Boolean(comparison?.contentEquivalent);
-    // 主干引用不可解析时不做有差异的断言；否则统一使用有效独有改动结论。
-    wt.hasCommittedDiff = Boolean(mainTree) && Boolean(comparison?.hasUniqueCommittedChanges);
-    wt.mergeType = comparison?.mergeType || 'unmerged';
+    wt.isContentEqualToBase = isBase || Boolean(comparison?.contentEquivalent);
+    wt.isContentEqualToMain = wt.isContentEqualToBase;
+    wt.hasCommittedDiff = Boolean(comparison?.hasUniqueCommittedChanges);
+    wt.mergeType = comparison?.mergeType || (isBase ? 'direct' : 'unmerged');
     wt.historicalIntegration = comparison?.historicalIntegration || null;
     wt.aheadCount = comparison?.ahead || 0;
     wt.behindCount = comparison?.behind || 0;
-    wt.hasDiff = wt.isDirty || wt.hasCommittedDiff || wt.aheadCount > 0;
-  }));
-
+    wt.hasDiff = Boolean(wt.isDirty || wt.hasCommittedDiff || wt.aheadCount > 0);
+  });
   return worktrees;
 }
 
 /**
  * 获取当前主工作区对应的比较分支。导出供远端分支管理域服务复用（远端分支相对主干的领先/落后统计）。
  * 同一仓库可能长期在版本分支开发，origin/HEAD 未必是当前要观察的主干。
+ * @param {string} repoPath - 仓库路径
+ * @param {Array<object>|null} [worktrees] - 本次已读取的工作区登记
+ * @returns {Promise<string>} 主工作区分支或默认分支名
  */
 export async function detectMainBranch(repoPath, worktrees = null) {
-  const mainWorktree = (worktrees || await getWorktrees(repoPath)).find(wt => wt.isMain && wt.branch);
+  const mainWorktree = (worktrees || await readWorktreeList(repoPath)).find(wt => wt.isMain && wt.branch);
   if (mainWorktree) return mainWorktree.branch;
 
   let mainBranch = 'main';
   try {
     const symref = await runGit(repoPath, ['symbolic-ref', 'refs/remotes/origin/HEAD']);
-    mainBranch = symref.split('/').pop() || 'main';
+    mainBranch = symref.replace(/^refs\/remotes\/origin\//, '') || 'main';
   } catch {
     // 主工作区处于 detached HEAD 且没有 origin/HEAD 时才走这里。
     // 必须按完整分支名精确匹配：旧实现用 branch --list 的文本做 includes，
     // 仅存在 main-feature 时会被误判成 main，导致该分支逃过主分支删除保护。
-    const branches = (await runGit(repoPath, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']))
+    const branches = (await runGit(repoPath, ['for-each-ref', '--format=%(refname:strip=2)', 'refs/heads']))
       .split('\n').map(name => name.trim()).filter(Boolean);
     if (branches.includes('main')) mainBranch = 'main';
     else if (branches.includes('master')) mainBranch = 'master';
@@ -585,21 +677,22 @@ export async function getUnifiedRefComparison(repoPath, sourceRef, targetRef, op
  * @returns {Promise<void>}
  */
 export async function annotateDeliveredViaBranches(repoPath, branchList) {
-  const carriers = branchList.filter(b => !b.isMain && b.isMerged);
-  const candidates = branchList.filter(b => !b.isMain && !b.isMerged && !b.deliveredViaBranch);
+  const carriers = branchList.filter(b => !b.isMain && !b.isBase && !b.baseUncertain && b.isMerged);
+  const candidates = branchList.filter(b => !b.isMain && !b.isBase && !b.baseUncertain && !b.isMerged && !b.deliveredViaBranch);
   if (carriers.length === 0 || candidates.length === 0) return;
 
   for (const branch of candidates) {
     const branchTs = branch.committerTs || 0;
-    const carrierCandidates = carriers.filter(c => (c.committerTs || 0) >= branchTs);
+    // 即使载体包含分支全部提交，也只能证明它交付到了载体自己的基准。
+    const carrierCandidates = carriers.filter(c => c.baseBranch === branch.baseBranch && (c.committerTs || 0) >= branchTs);
     for (const carrier of carrierCandidates) {
       try {
-        await runGit(repoPath, ['merge-base', '--is-ancestor', branch.name, carrier.name]);
+        await runGit(repoPath, ['merge-base', '--is-ancestor', branch.head || branch.name, carrier.head || carrier.name]);
         branch.deliveredViaBranch = carrier.name;
-        if (!branch.inUseByWorktree) {
+        if (!branch.inUseByWorktree && !branch.isProtected) {
           branch.isSafeToDelete = true;
           branch.isStaleOnly = false;
-          branch.redundancyReason = `成果已经由分支 ${carrier.name} 合入主分支，本分支为过时快照且无 Worktree 引用 (安全可删)`;
+          branch.redundancyReason = `成果已由 ${carrier.name} 合入 ${branch.baseBranch || '主分支'}，本分支为过时快照且无 Worktree 引用 (安全可删)`;
         }
         break;
       } catch {
@@ -620,7 +713,7 @@ export function annotateWorktreesFromBranches(worktrees, branches) {
   const byName = new Map(branches.map(branch => [branch.name, branch]));
   for (const wt of worktrees) {
     const branch = wt.branch ? byName.get(wt.branch) : null;
-    if (!branch) continue;
+    if (!branch || branch.baseBranch !== wt.baseBranch || wt.isBase || wt.baseUncertain) continue;
 
     if (branch.deliveredViaBranch) {
       wt.deliveredViaBranch = branch.deliveredViaBranch;
@@ -631,6 +724,7 @@ export function annotateWorktreesFromBranches(worktrees, branches) {
     if (branch.mergeType === 'historical'
       && branch.historicalIntegration
       && branch.historicalIntegration.unexplainedPaths.length === 0) {
+      wt.isContentEqualToBase = true;
       wt.isContentEqualToMain = true;
       wt.hasCommittedDiff = false;
       wt.aheadCount = 0;
@@ -657,20 +751,20 @@ export function annotateWorktreesFromBranches(worktrees, branches) {
  * @returns {Promise<void>}
  */
 export async function annotateDeliveredViaWorktrees(repoPath, worktrees, branches) {
-  const carrierPool = branches.filter(b => !b.isMain && b.isMerged);
+  const carrierPool = branches.filter(b => !b.isMain && !b.isBase && !b.baseUncertain && b.isMerged);
   if (carrierPool.length === 0) return;
   const tsByName = new Map(branches.map(b => [b.name, b.committerTs || 0]));
 
   for (const wt of worktrees) {
-    if (!wt.branch || !wt.hasCommittedDiff || wt.deliveredViaBranch) continue;
+    if (!wt.branch || wt.isBase || wt.baseUncertain || !wt.hasCommittedDiff || wt.deliveredViaBranch) continue;
     const branchTs = tsByName.get(wt.branch) || 0;
     for (const carrier of carrierPool) {
       // 排除自身：分支面板与 worktree 面板判定口径不同（前者含历史整合推断），
       // worktree 分支可能自身已在载体池，而 X ⊂ X 恒真会造成「自己交付自己」的荒谬标记
-      if (carrier.name === wt.branch) continue;
+      if (carrier.name === wt.branch || carrier.baseBranch !== wt.baseBranch) continue;
       if ((carrier.committerTs || 0) < branchTs) continue;
       try {
-        await runGit(repoPath, ['merge-base', '--is-ancestor', wt.branch, carrier.name]);
+        await runGit(repoPath, ['merge-base', '--is-ancestor', wt.head || wt.branch, carrier.head || carrier.name]);
         wt.deliveredViaBranch = carrier.name;
         break;
       } catch {
@@ -793,173 +887,170 @@ async function findHistoricalIntegration(repoPath, mainBranch, branchName, histo
 }
 
 /**
- * 获取分支列表及冗余分析
+ * 获取本地分支相对各自基准的冗余分析，包括未被任何工作区检出的分支。
+ * @param {string} repoPath - 仓库路径
+ * @param {object} [context] - 同一次检查的基准上下文
+ * @returns {Promise<{mainBranch: string, branches: Array<object>}>} 主分支和所有本地分支
  */
-export async function getBranches(repoPath) {
-  const worktrees = await getWorktrees(repoPath);
-  const mainBranch = await detectMainBranch(repoPath, worktrees);
-  const historyCache = new Map();
-
-  let mergedBranches = [];
-  try {
-    const mergedOut = await runGit(repoPath, ['branch', '--merged', mainBranch]);
-    mergedBranches = mergedOut.split('\n').map(b => b.replace('*', '').trim()).filter(Boolean);
-  } catch {
-    // ignore
-  }
-
-  const activeWorktreeBranches = new Set(worktrees.map(w => w.branch).filter(Boolean));
-
-  // 字段用 NUL 分隔：Git 允许分支名包含 '|'，用 '|' 作分隔符会把名称截断。
-  // 每条记录以 NUL 结尾，git 追加的换行构成 "\0\n" 记录边界，可安全切分。
-  const format = '%(refname:short)%00%(authordate:relative)%00%(authorname)%00%(subject)%00%(committerdate:iso8601)%00';
-  const rawBranches = await runGit(repoPath, ['for-each-ref', '--format=' + format, 'refs/heads/']);
-
-  const branchRecords = [];
-  for (const line of rawBranches.split('\0\n')) {
-    if (!line.trim()) continue;
-    const [name, relativeTime, author, subject, isoDate] = line.split('\0');
-
-    const isMain = name === mainBranch || name === 'master' || name === 'dev';
-    // committerTs 供传递吸收判定做载体时间剪枝（载体 tip 必然不早于被载体）
-    branchRecords.push({ name, relativeTime, author, subject, isoDate, isMain, committerTs: new Date(isoDate).getTime() || 0 });
-  }
-
-  const branchList = await Promise.all(branchRecords.map(async ({ name, relativeTime, author, subject, isoDate, isMain, committerTs }) => {
-    const directMergedByGit = mergedBranches.includes(name);
-    const comparison = isMain
-      ? {
-        historyAhead: 0,
-        historyBehind: 0,
-        ahead: 0,
-        behind: 0,
-        contentEquivalent: true,
-        isCommittedContentEqual: true,
-        hasUniqueCommittedChanges: false,
-        isMerged: true,
-        isDirectlyMerged: true,
-        isMergedByContent: true,
-        isTreeEqual: true,
-        isPatchEquivalent: true,
-        isMergeTreeEqual: true,
-        mergeType: 'direct'
-      }
-      : await getUnifiedRefComparison(repoPath, mainBranch, name, { includeHistorical: true, historyCache });
-    const mergeStatus = comparison;
-    // 保留 `branch --merged` 作为兼容性证据；祖先检查是同一语义的更明确实现。
-    const isMerged = directMergedByGit || mergeStatus.isMerged;
-    const isDirectlyMerged = directMergedByGit || mergeStatus.isDirectlyMerged;
-    const inUseByWorktree = activeWorktreeBranches.has(name);
-    let contentComparison = null;
-    const historicalIntegration = mergeStatus.historicalIntegration || null;
-    if (!isMain && !isMerged) {
-      contentComparison = await compareBranchChangedFiles(repoPath, mainBranch, name);
-    }
-    const isHistoricallyMerged = Boolean(
-      historicalIntegration && historicalIntegration.unexplainedPaths.length === 0
-    );
-    const effectiveIsMerged = isMerged || isHistoricallyMerged;
-    const effectiveIsDirectlyMerged = isDirectlyMerged;
-
-    const daysOld = Math.floor((Date.now() - new Date(isoDate).getTime()) / (1000 * 60 * 60 * 24));
-    const isStale = !isMain && daysOld > 30;
-    const isSafeToDelete = !isMain && effectiveIsMerged && !inUseByWorktree;
+export async function getBranches(repoPath, context) {
+  const { worktrees, mainBranch, resolve, compare } = context || await getComparisonContext(repoPath);
+  const active = new Set(worktrees.map(w => w.branch).filter(Boolean));
+  // NUL 分隔保留合法分支名和标题中的竖线。只取 refs/heads 下的完整分支名。
+  const format = '%(refname:strip=2)%00%(objectname)%00%(authordate:relative)%00%(authorname)%00%(subject)%00%(committerdate:iso8601)%00';
+  const raw = await runGit(repoPath, ['for-each-ref', '--format=' + format, 'refs/heads/']);
+  const records = raw.split('\0\n').filter(Boolean);
+  const branches = await mapGitItems(records, async record => {
+    const [name, head, relativeTime, author, subject, isoDate] = record.split('\0');
+    const base = await resolve(name, head);
+    const isMain = name === mainBranch;
+    // 保留既有 master/dev 删除保护，不能据分支名推断它是别人的基准或已合入。
+    const isProtected = isMain || base.isBase || name === 'master' || name === 'dev';
+    const comparison = base.isBase || isMain
+      ? { contentEquivalent: true, isDirectlyMerged: true, isMergedByContent: true, isTreeEqual: true, mergeType: 'direct' }
+      : await compare(base.baseHead || base.baseBranch, head);
+    const isMerged = comparison.contentEquivalent;
+    const inUseByWorktree = active.has(name);
+    const contentComparison = !isMerged ? await compareBranchChangedFiles(repoPath, base.baseHead || base.baseBranch, head) : null;
+    const committerTs = new Date(isoDate).getTime() || 0;
+    const daysOld = Math.floor((Date.now() - committerTs) / 86400000);
+    const isStale = !isProtected && daysOld > 30;
+    const isSafeToDelete = !isProtected && !base.baseUncertain && Boolean(base.baseHead) && isMerged && !inUseByWorktree;
     const isStaleOnly = isStale && !isSafeToDelete && !inUseByWorktree;
 
     let redundancyReason = null;
-    if (!isMain) {
-      if (isSafeToDelete) {
-        if (effectiveIsDirectlyMerged) {
-          redundancyReason = '已合并至主分支且无 Worktree 引用 (安全可删)';
-        } else if (mergeStatus.isTreeEqual || mergeStatus.isMergeTreeEqual) {
-          redundancyReason = '分支改动已通过协调分支合入，合并结果与主分支一致 (安全可删)';
-        } else if (isHistoricallyMerged) {
-          redundancyReason = `历史整合提交 ${historicalIntegration.integrationCommit.slice(0, 8)} 已覆盖分支改动路径，当前差异均可由后续主分支演进解释 (安全可删)`;
-        } else {
-          redundancyReason = '分支提交补丁已等价合入主分支，且无 Worktree 引用 (安全可删)';
-        }
-      } else if (isStaleOnly) {
-        redundancyReason = `超过 ${daysOld} 天未活动陈旧分支`;
-      }
+    if (isSafeToDelete) {
+      const reason = {
+        direct: '提交已合入',
+        tree: '文件内容与基准一致',
+        'merge-tree': '合并结果与基准一致',
+        historical: `历史整合提交 ${comparison.historicalIntegration?.integrationCommit.slice(0, 8)} 已覆盖分支改动`,
+        patch: '分支补丁已等价合入'
+      }[comparison.mergeType];
+      redundancyReason = `${reason}（基准 ${base.baseBranch}），无 Worktree 引用，可安全删除`;
+    } else if (isStaleOnly) {
+      redundancyReason = `超过 ${daysOld} 天未活动陈旧分支`;
     }
-
     return {
-      name,
-      relativeTime,
-      author,
-      subject,
-      daysOld,
-      isMain,
-      isMerged: effectiveIsMerged,
-      isDirectlyMerged: effectiveIsDirectlyMerged,
-      isMergedByContent: mergeStatus.isMergedByContent || isHistoricallyMerged,
-      isTreeEqual: mergeStatus.isTreeEqual,
-      isPatchEquivalent: mergeStatus.isPatchEquivalent,
-      isMergeTreeEqual: mergeStatus.isMergeTreeEqual,
-      mergeType: isHistoricallyMerged ? 'historical' : (isDirectlyMerged ? 'direct' : mergeStatus.mergeType),
+      name, head, relativeTime, author, subject, daysOld, isMain, isProtected, ...base,
+      isMerged, aheadCount: comparison.ahead ?? 0, behindCount: comparison.behind ?? 0,
+      isDirectlyMerged: comparison.isDirectlyMerged,
+      isMergedByContent: comparison.isMergedByContent || comparison.mergeType === 'historical',
+      isTreeEqual: comparison.isTreeEqual,
+      isPatchEquivalent: comparison.isPatchEquivalent,
+      isMergeTreeEqual: comparison.isMergeTreeEqual,
+      mergeType: comparison.mergeType,
       contentComparison,
-      historicalIntegration,
-      inUseByWorktree,
-      committerTs,
-      isStale,
-      isSafeToDelete,
-      isStaleOnly,
-      redundancyReason
+      historicalIntegration: comparison.historicalIntegration || null,
+      inUseByWorktree, committerTs, isStale, isSafeToDelete, isStaleOnly, redundancyReason
     };
-  }));
-
-  // 传递吸收判定：在四方判定之外识别「成果已经由载体分支进入主干」的过时快照
-  await annotateDeliveredViaBranches(repoPath, branchList);
-
-  return { mainBranch, branches: branchList };
+  });
+  await annotateDeliveredViaBranches(repoPath, branches);
+  return { mainBranch, branches };
 }
 
 /**
- * 获取可批量清理的 Worktree 与分支。
- * Worktree 必须仍在磁盘、未加锁且无未提交修改；分支必须已合入或已交付，
- * 并且不能被任何 Worktree 绑定。失联 Worktree 由 prune 单独处理。
- * @param {string} repoPath 仓库路径
- * @returns {Promise<{worktrees: Array<object>, branches: Array<object>}>} 可清理候选
+ * 总览与清理使用同一轮快照；同名分支和工作区仅计算一次比较与基准。
+ * @param {string} repoPath - 仓库路径
+ * @returns {Promise<object>} 主分支、工作区及分支的统一判定
+ */
+export async function inspectRepository(repoPath) {
+  const context = await getComparisonContext(repoPath);
+  const [worktrees, { branches, mainBranch }] = await Promise.all([
+    getWorktrees(repoPath, context), getBranches(repoPath, context)
+  ]);
+  annotateWorktreesFromBranches(worktrees, branches);
+  // 分支与工作区共用比较器，按分支名同步即可。无需再次遍历同一组载体。
+  const protectedNames = new Set(branches.filter(b => b.isProtected).map(b => b.name));
+  for (const wt of worktrees) {
+    // 总览和预览共用相同结论。不能依赖“未显示领先”反推安全，状态未知也必须排除。
+    wt.isSafeToRemove = Boolean(!wt.isMain && !wt.isBase && !wt.isLocked && !wt.baseUncertain && wt.baseHead
+      && !protectedNames.has(wt.branch) && wt.existsOnDisk && !wt.isPrunable && wt.isDirty === false
+      && (wt.isContentEqualToBase || wt.deliveredViaBranch));
+  }
+  return { mainBranch, worktrees, branches };
+}
+
+/**
+ * 清理候选必须具有明确且可复核的比较基准。失联工作区由 prune 单独处理。
+ * @param {string} repoPath - 仓库路径
+ * @returns {Promise<{worktrees: Array<object>, branches: Array<object>}>} 候选与预览时的版本信息
  */
 export async function getCleanupCandidates(repoPath) {
-  const worktrees = await getWorktrees(repoPath);
-  const branchData = await getBranches(repoPath);
-  annotateWorktreesFromBranches(worktrees, branchData.branches);
-  await annotateDeliveredViaWorktrees(repoPath, worktrees, branchData.branches);
-
+  const { worktrees, branches } = await inspectRepository(repoPath);
+  const snapshot = item => ({
+    head: item.head, baseBranch: item.baseBranch, baseHead: item.baseHead, mergeType: item.mergeType || null
+  });
   return {
-    worktrees: worktrees
-      .filter(wt => !wt.isMain && wt.existsOnDisk && !wt.isPrunable && wt.isDirty === false && !wt.isLocked
-        && (wt.isContentEqualToMain || wt.deliveredViaBranch))
-      .map(wt => ({ path: wt.path, branch: wt.branch || '', mergeType: wt.mergeType || null })),
-    branches: branchData.branches
-      .filter(branch => !branch.isMain && !branch.inUseByWorktree
-        && (branch.isMerged || branch.deliveredViaBranch))
-      .map(branch => ({ name: branch.name, mergeType: branch.mergeType || null }))
+    worktrees: worktrees.filter(wt => wt.isSafeToRemove)
+      .map(wt => ({ path: wt.path, branch: wt.branch || '', ...snapshot(wt) })),
+    branches: branches.filter(b => b.isSafeToDelete).map(b => ({ name: b.name, ...snapshot(b) }))
   };
 }
 
 /**
- * 清理冗余分支
+ * 批量执行时逐项检查预览之后可能移动的分支和基准。前一项移除工作区后，
+ * 后续项不能再依赖同一份登记信息。提交不变时可沿用本轮已核验的内容判定。
+ * @param {string} repoPath - 仓库路径
+ * @param {object} candidate - 当前待移除的工作区或分支快照
+ * @param {object} [options] - 单项操作允许用户明确确认尚未判明的归属
+ * @param {boolean} [options.manual] - 是否为单项手动确认
+ * @returns {Promise<void>} 绑定、锁或提交变化时拒绝执行
  */
-export async function deleteBranch(repoPath, branchName, force = false) {
-  // 内容已合入但提交祖先关系不成立时，Git 的 `-d` 仍会拒绝删除。
-  // 先重新核验这类分支，再使用 `-D`，避免依赖过期页面状态或误删未合入分支。
-  let effectiveForce = Boolean(force);
-  if (!effectiveForce) {
-    const worktrees = await getWorktrees(repoPath);
-    const mainBranch = await detectMainBranch(repoPath, worktrees);
-    const mergeStatus = await getBranchMergeStatus(repoPath, mainBranch, branchName);
-    effectiveForce = mergeStatus.isMergedByContent && !mergeStatus.isDirectlyMerged;
-    if (!effectiveForce) {
-      const historicalIntegration = await findHistoricalIntegration(repoPath, mainBranch, branchName, new Map());
-      effectiveForce = Boolean(
-        historicalIntegration && historicalIntegration.unexplainedPaths.length === 0
-      );
+export async function verifyCleanupCandidate(repoPath, candidate, { manual = false } = {}) {
+  const { worktrees, resolve, mainBranch } = await getComparisonContext(repoPath);
+  const name = candidate.name || candidate.branch;
+  const wt = candidate.path && worktrees.find(item => item.path === candidate.path);
+  const readHead = branch => runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`]).catch(() => null);
+  const [base, head, baseHead] = await Promise.all([
+    resolve(name, candidate.head),
+    name ? readHead(name) : wt?.head,
+    readHead(candidate.baseBranch)
+  ]);
+  if (!head || (!manual && !baseHead) || base.isBase || name === mainBranch
+    || base.baseUncertain !== (manual && candidate.baseUncertain === true)
+    || base.baseBranch !== candidate.baseBranch
+    || candidate.head !== head || candidate.baseHead !== baseHead
+    || (candidate.path && (!wt || wt.isMain || wt.isLocked || wt.isPrunable || !wt.existsOnDisk
+      || wt.head !== head || (wt.branch || '') !== candidate.branch))
+    || (!candidate.path && worktrees.some(item => item.branch === name))) {
+    throw Object.assign(new Error('基准或目标状态已变化，已取消清理'), { statusCode: 409 });
+  }
+  if (wt && !manual) {
+    const status = await readWorktreeChanges(wt.path);
+    if (status) throw Object.assign(new Error('工作区出现未提交修改，已取消清理'), { statusCode: 409 });
+  }
+}
+
+/**
+ * 只删除用户明确强删或再次确认已交付的分支。Git 的 -d 默认检查 upstream/HEAD，
+ * 从主目录执行时并不知道已锁定的其它基准，必须在这里先核对实际归属。
+ * @param {string} repoPath - 仓库路径
+ * @param {string} branchName - 本地分支名
+ * @param {boolean} [force] - 是否明确放弃未合入提交
+ * @param {object} [expected] - 操作确认时的分支与基准快照
+ * @returns {Promise<object>} 删除结果
+ */
+export async function deleteBranch(repoPath, branchName, force = false, expected = null) {
+  if (force !== true) {
+    const { branches } = await getBranches(repoPath);
+    const branch = branches.find(b => b.name === branchName);
+    if (!branch?.isSafeToDelete || (expected && (expected.head !== branch.head || expected.baseBranch !== branch.baseBranch
+      || expected.baseHead !== branch.baseHead))) {
+      throw Object.assign(new Error('分支未合入对应基准、仍被占用或状态已变化，已取消删除'), { statusCode: 409 });
+    }
+    await verifyCleanupCandidate(repoPath, branch);
+  } else if (expected) {
+    await verifyCleanupCandidate(repoPath, { ...expected, name: branchName, path: null }, {
+      manual: expected.baseUncertain === true
+    });
+  } else {
+    // 兼容尚未提交快照的旧版客户端。Git 可以阻止删除已检出的分支，但主区游离时仍需应用保护。
+    const { worktrees, mainBranch } = await getComparisonContext(repoPath);
+    if (branchName === mainBranch || worktrees.some(wt => wt.branch === branchName)) {
+      throw Object.assign(new Error('主分支和已检出的分支不能删除'), { statusCode: 409 });
     }
   }
-  const flag = effectiveForce ? '-D' : '-d';
-  await runGit(repoPath, ['branch', flag, branchName]);
+  await runGit(repoPath, ['branch', '-D', '--', branchName]);
   const stillExists = await checkBranchExists(repoPath, branchName);
   return { deleted: !stillExists, branchName };
 }
@@ -970,7 +1061,7 @@ export async function deleteBranch(repoPath, branchName, force = false) {
 export async function removeWorktree(repoPath, worktreePath, force = false) {
   const args = ['worktree', 'remove'];
   if (force) args.push('--force');
-  args.push(worktreePath);
+  args.push('--', worktreePath);
   await runGit(repoPath, args);
   const stillExists = await checkWorktreeExists(repoPath, worktreePath);
   return { removed: !stillExists, worktreePath };
@@ -1042,7 +1133,7 @@ export async function createWorktree({ repoPath, worktreePath, branchMode, branc
     }
   }
 
-  const worktrees = await getWorktrees(repoPath);
+  const worktrees = await readWorktreeList(repoPath);
   if (branchMode === 'existing') {
     const exists = await runGitResult(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
     if (!exists.ok) {
@@ -1075,7 +1166,11 @@ export async function createWorktree({ repoPath, worktreePath, branchMode, branc
     if (!startOk.ok) {
       throw Object.assign(new Error(`起点引用「${ref}」不可解析（可用本地分支或「远端/分支」）`), { statusCode: 404 });
     }
-    args.push(ref);
+    args.push(await checkBranchExists(repoPath, ref) ? `refs/heads/${ref}` : ref);
+  } else if (worktrees.some(wt => wt.isLocked && canUseAsBase(wt))) {
+    // 在几个版本同头时，只记 HEAD 会永久丢失来源。把当前具名分支写进 Git 自己的创建记录。
+    const branch = await runGit(repoPath, ['branch', '--show-current']);
+    if (branch) args.push(`refs/heads/${branch}`);
   }
 
   try {
@@ -1085,7 +1180,7 @@ export async function createWorktree({ repoPath, worktreePath, branchMode, branc
   }
 
   // 检出后读取实际分支（new 模式下 -b 的分支即 branchName；upstream 由 git 按起点自动建立）
-  const branch = (await runGit(worktreePath, ['symbolic-ref', '--short', 'HEAD']).catch(() => '')) || branchName;
+  const branch = (await runGit(worktreePath, ['branch', '--show-current']).catch(() => '')) || branchName;
   const head = await runGit(worktreePath, ['rev-parse', 'HEAD']);
   return { ok: true, path: path.resolve(worktreePath), branch, head };
 }
@@ -1107,7 +1202,7 @@ export async function setWorktreeLock({ repoPath, worktreePath, lock, reason }) 
   if (!worktreePath || !path.isAbsolute(worktreePath)) {
     throw Object.assign(new Error('worktree 路径必须为绝对路径'), { statusCode: 400 });
   }
-  const worktrees = await getWorktrees(repoPath);
+  const worktrees = await readWorktreeList(repoPath);
   const targetReal = await toRealPathSafe(worktreePath);
   const entries = await Promise.all(worktrees.map(async wt => ({ wt, realPath: await toRealPathSafe(wt.path) })));
   const target = entries.find(entry => entry.realPath === targetReal)?.wt;
@@ -1167,7 +1262,7 @@ export async function renameWorktreeDirectory({ repoPath, worktreePath, newName 
     throw Object.assign(new Error('名称不能为空'), { statusCode: 400 });
   }
 
-  const worktrees = await getWorktrees(repoPath);
+  const worktrees = await readWorktreeList(repoPath);
   const targetReal = await toRealPathSafe(worktreePath);
   const entries = await Promise.all(worktrees.map(async wt => ({ wt, realPath: await toRealPathSafe(wt.path) })));
   const target = entries.find(entry => entry.realPath === targetReal)?.wt;
@@ -1342,7 +1437,7 @@ function buildBranchMeta(info) {
 
 /**
  * 把 ref 选择器解析为统一的描述对象。
- * - worktree：按 realpath 在 getWorktrees 列表中匹配，并校验磁盘存在性；
+ * - worktree：按 realpath 在 Git 登记列表中匹配，并校验磁盘存在性；
  *   未登记返回 404，已失联（目录被删或 porcelain 标记 prunable）返回 409
  * - branch：用 rev-parse --verify 校验本地分支存在并取分支头 SHA，不存在返回 404
  * @returns {Promise<{kind: string, value: string, refName: string,
@@ -1417,11 +1512,14 @@ export async function getRefDiff(repoPath, source, target, requestedMode = null)
   let worktrees = null;
   let worktreeRealPaths = null;
   if (source.kind === 'worktree' || target.kind === 'worktree') {
-    worktrees = await getWorktrees(repoPath);
+    worktrees = await readWorktreeList(repoPath);
     worktreeRealPaths = await Promise.all(worktrees.map(wt => toRealPathSafe(wt.path)));
   }
   const sourceInfo = await resolveRefSelector(repoPath, source, worktrees, worktreeRealPaths);
   const targetInfo = await resolveRefSelector(repoPath, target, worktrees, worktreeRealPaths);
+  // 手工比对有明确的两个端点，无需推断其余分支的归属或读取无关工作区的状态。
+  const selected = new Set([sourceInfo.worktree, targetInfo.worktree].filter(Boolean));
+  await Promise.all([...selected].map(loadWorktreeStatus));
 
   // 特殊场景 1：同一 Worktree 自己和自己 diff（工作区自审查模式）。
   // 此时仅允许且锁定【仅未提交以及未跟踪】模式，其它模式不可用
@@ -1479,15 +1577,13 @@ export async function getRefDiff(repoPath, source, target, requestedMode = null)
     };
   }
 
-  const sourceRef = sourceInfo.refName;
-  const targetRef = targetInfo.refName;
   const sourceHead = sourceInfo.head || sourceInfo.worktree.head;
   const targetHead = targetInfo.head || targetInfo.worktree.head;
   const targetIsWorktree = targetInfo.kind === 'worktree';
 
   // 提交计数、内容吸收与历史整合统一由同一个比较器计算，避免 Diff 与其它面板
   // 在 squash/cherry-pick/revert 场景显示不同结论。
-  const comparison = await getUnifiedRefComparison(repoPath, sourceRef, targetRef, { includeHistorical: true });
+  const comparison = await getUnifiedRefComparison(repoPath, sourceHead, targetHead, { includeHistorical: true });
   const {
     historyAhead,
     historyBehind,
@@ -1504,7 +1600,7 @@ export async function getRefDiff(repoPath, source, target, requestedMode = null)
   if (hasTargetCommittedChanges) {
     try {
       // 分叉场景以共同祖先为基准，避免把 Main 独有提交混入 Target Diff。
-      targetDiffBase = await runGit(repoPath, ['merge-base', sourceRef, targetRef]);
+      targetDiffBase = await runGit(repoPath, ['merge-base', sourceHead, targetHead]);
     } catch {
       // 无共同祖先时没有三点语义可用，退回 Source 作为比较基准。
       targetDiffBase = sourceHead;
@@ -1524,7 +1620,7 @@ export async function getRefDiff(repoPath, source, target, requestedMode = null)
   let committedDiff = '';
   if (hasTargetCommittedChanges) {
     try {
-      committedDiff = await runGit(repoPath, ['diff', '-p', '-U3', targetDiffBase, targetRef]);
+      committedDiff = await runGit(repoPath, ['diff', '-p', '-U3', targetDiffBase, targetHead]);
     } catch (err) {
       committedDiff = `获取 Diff 失败: ${err.message}`;
     }
@@ -1533,7 +1629,7 @@ export async function getRefDiff(repoPath, source, target, requestedMode = null)
   const committedFiles = [];
   try {
     const numstatOut = hasTargetCommittedChanges
-      ? await runGit(repoPath, ['diff', '--numstat', targetDiffBase, targetRef])
+      ? await runGit(repoPath, ['diff', '--numstat', targetDiffBase, targetHead])
       : '';
     for (const line of numstatOut.split('\n')) {
       if (!line.trim()) continue;
@@ -1559,7 +1655,7 @@ export async function getRefDiff(repoPath, source, target, requestedMode = null)
   //      （隐含把工作区算进来，领先分支以共同祖先为基准；落后分支以自身 HEAD 为基准，
   //      只保留本地未提交修改），并把 untracked 补入；
   //    - target 为 branch：没有工作区可比，等价于在 repoPath 下执行
-  //      `git diff <base> <targetRef>`，结果与 committed 完全一致，直接复用。
+  //      `git diff <base> <targetHead>`，结果与 committed 完全一致，直接复用。
   let allFiles = [];
   if (targetIsWorktree) {
     try {
@@ -1806,12 +1902,43 @@ export async function getUncommittedDiff(worktreePath) {
 }
 
 /**
+ * 提交列表和领先/落后徽标必须使用相同的顶点与基准。分支入口可能在另一工作区
+ * 执行，不能根据调用目录决定归属。显式传入的 Diff / MR 基准始终优先。
+ */
+async function resolveHistoryRefs(worktreePath, options) {
+  // 两个入口共用同一套引用校验。允许中文等本地分支名，拒绝选项及范围表达式。
+  for (const key of ['base', 'ref']) {
+    const value = options[key];
+    if (value && (typeof value !== 'string' || !/^(?!-)[\p{L}\p{M}\p{N}_/.-]+$/u.test(value) || value.includes('..'))) {
+      throw Object.assign(new Error(`${key} 参数包含非法字符`), { statusCode: 400 });
+    }
+  }
+  const context = await getComparisonContext(worktreePath);
+  const realPath = await toRealPathSafe(worktreePath);
+  const paths = await Promise.all(context.worktrees.map(wt => toRealPathSafe(wt.path)));
+  const current = context.worktrees[paths.indexOf(realPath)];
+  const branch = options.ref || current?.branch || 'HEAD';
+  // 优先解析本地分支。分支与标签同名时，Git 对短名称的默认解释可能指向另一个版本。
+  async function readCommit(ref) {
+    return runGit(worktreePath, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]).catch(() => null);
+  }
+  const head = options.ref ? await readCommit(`refs/heads/${branch}`) || await readCommit(branch)
+    : current?.head || await readCommit('HEAD');
+  if (!head) throw Object.assign(new Error('指定的分支不存在'), { statusCode: 404 });
+  const resolved = options.base ? null : await context.resolve(options.ref || current?.branch, head);
+  const base = options.base || resolved.baseBranch;
+  const baseRef = resolved?.baseHead || await readCommit(`refs/heads/${base}`) || await readCommit(base)
+    || (!base.startsWith('origin/') ? await readCommit(`refs/remotes/origin/${base}`) : null);
+  return { branch, head, base, baseRef };
+}
+
+/**
  * 获取指定 worktree 的提交记录
  * @param {string} worktreePath - worktree 绝对路径
  * @param {object} options
  * @param {number} [options.limit=30] - 返回条数 (1-100)
  * @param {number} [options.offset=0] - 偏移量
- * @param {string} [options.base] - 基准分支 (不传则自动检测 main/master)
+ * @param {string} [options.base] - 基准分支，缺省使用目标分支所属基准
  * @param {string} [options.author] - 按作者过滤 (直通 git --author)
  * @param {string} [options.since] - 起始时间过滤 (直通 git --since, ISO 日期或日期时间)
  * @param {string} [options.until] - 结束时间过滤 (直通 git --until, ISO 日期或日期时间)
@@ -1830,16 +1957,6 @@ export async function getWorktreeCommits(worktreePath, options = {}) {
   if (!worktreePath || !path.isAbsolute(worktreePath)) {
     throw Object.assign(new Error('worktree 路径必须为绝对路径'), { statusCode: 400 });
   }
-  if (options.base && (!/^[a-zA-Z0-9_/.-]+$/.test(options.base) || options.base.includes('..'))) {
-    throw Object.assign(new Error('base 参数包含非法字符'), { statusCode: 400 });
-  }
-  // ref 参数（分支查看模式）：提供时以该引用为提交列表的顶点，取代从 worktree
-  // porcelain 解析出的当前分支，用于分支列表直接查看任意分支的提交记录；
-  // 白名单与 base 相同，杜绝选项注入与 `..` 范围拼接
-  if (options.ref && (!/^[a-zA-Z0-9_/.-]+$/.test(options.ref) || options.ref.includes('..'))) {
-    throw Object.assign(new Error('ref 参数包含非法字符'), { statusCode: 400 });
-  }
-
   // 过滤参数白名单校验: 全部可选, 缺省时行为与原来完全一致。
   // author/grep 为自由文本, 原始值禁止换行/NUL(防注入), trim 后禁止空值/超长/'-' 开头(防 flag 注入)。
   // since/until 限定为数值范围合法的 ISO 日期或日期时间, 避免任意字符串透传给 git 解析。
@@ -1903,107 +2020,15 @@ export async function getWorktreeCommits(worktreePath, options = {}) {
     throw Object.assign(new Error('指定的 worktree 路径不存在'), { statusCode: 404 });
   }
 
-  // 1. 验证 worktreePath 是否存在于 git worktree list 中
-  const wtOutput = await runGit(worktreePath, ['worktree', 'list', '--porcelain']);
-  if (!wtOutput) {
-    throw new Error('无法读取 Worktree 列表');
-  }
-
-  const lines = wtOutput.split('\n');
-  let currentPath = '';
-  let branch = '';
-  let head = '';
-  let worktreeIndex = -1;
-  let mainBranch = '';
-
-  for (const line of lines) {
-    if (line.startsWith('worktree ')) {
-      worktreeIndex += 1;
-      currentPath = line.slice(9).trim();
-    } else if (line.startsWith('HEAD ')) {
-      if (path.resolve(currentPath) === path.resolve(worktreePath)) {
-        head = line.slice(5).trim();
-      }
-    } else if (line.startsWith('branch ')) {
-      const parsedBranch = line.slice(7).replace('refs/heads/', '').trim();
-      if (worktreeIndex === 0) {
-        mainBranch = parsedBranch;
-      }
-      if (path.resolve(currentPath) === path.resolve(worktreePath)) {
-        branch = parsedBranch;
-      }
-    }
-  }
-
-  if (!head) {
-    head = (await runGit(worktreePath, ['rev-parse', 'HEAD'])) || '';
-  }
-
-  // 分支查看模式：以指定 ref 为顶点，覆盖 porcelain 解析出的分支与 HEAD。
-  // ref 为仓库级引用，在任何 worktree 路径下都可解析；无法解析时返回 404 而非空列表，
-  // 避免把不存在的分支误显示成「没有提交」
-  if (options.ref) {
-    try {
-      head = await runGit(worktreePath, ['rev-parse', '--verify', `${options.ref}^{commit}`]);
-      branch = options.ref;
-    } catch {
-      throw Object.assign(new Error('指定的分支不存在'), { statusCode: 404 });
-    }
-  }
-  const tipRef = options.ref || 'HEAD';
-
-  // 2. 基准分支检测
-  let base = options.base;
-  if (!base) {
-    // 优先使用当前仓库主工作区的分支，避免远程默认分支与本地主干不一致。
-    if (mainBranch) {
-      base = mainBranch;
-    } else {
-      try {
-        const symref = await runGit(worktreePath, ['symbolic-ref', 'refs/remotes/origin/HEAD']);
-        base = symref.split('/').pop() || 'main';
-      } catch {
-        try {
-          const branches = await runGit(worktreePath, ['branch', '--list']);
-          if (branches.includes('main')) base = 'main';
-          else if (branches.includes('master')) base = 'master';
-          else base = 'main';
-        } catch {
-          base = 'main';
-        }
-      }
-    }
-  }
-
-  // 主干默认展示完整历史；其他分支只有用户主动请求时才展示完整历史。
-  const isBaseWorktree = Boolean(branch && branch === base);
+  const { branch, head, base, baseRef } = await resolveHistoryRefs(worktreePath, options);
+  // 各基准默认展示完整历史。功能分支的基准不可解析时，不能回退到整条历史。
+  const isBaseWorktree = branch === base;
   const isFullHistory = isBaseWorktree || requestedFullHistory;
-
-  // 3. 计算提交范围。功能分支只取相对主干新增的提交，主干取全历史。
-  // 非主干找不到基准时保持空结果，不能退回 tipRef，否则会误显示整条历史。
-  let baseRef = base;
-  let baseAvailable = true;
-  let revRange = isFullHistory ? tipRef : null;
-  let comparison = null;
-  if (!isFullHistory) {
-    const baseCandidates = [base, base.startsWith('origin/') ? null : `origin/${base}`].filter(Boolean);
-    baseAvailable = false;
-    for (const candidate of baseCandidates) {
-      try {
-        await runGit(worktreePath, ['rev-parse', '--verify', candidate]);
-        baseRef = candidate;
-        baseAvailable = true;
-        break;
-      } catch {
-        // 继续尝试本地或远程的另一个同名基准引用。
-      }
-    }
-    if (baseAvailable) {
-      comparison = await getUnifiedRefComparison(worktreePath, baseRef, tipRef, { includeHistorical: true });
-      // 提交已经被基准吸收时，默认差异提交列表应与 Diff 文件列表一样为空；
-      // 用户仍可切换到完整历史查看原始提交。
-      if (comparison.hasUniqueCommittedChanges) revRange = `${baseRef}..${tipRef}`;
-    }
+  const baseAvailable = Boolean(baseRef);
+  let revRange = isFullHistory ? head : null;
+  if (!isFullHistory && baseAvailable) {
+    const comparison = await getUnifiedRefComparison(worktreePath, baseRef, head, { includeHistorical: true });
+    if (comparison.hasUniqueCommittedChanges) revRange = `${baseRef}..${head}`;
   }
 
   // 4. 获取提交总数
@@ -2076,7 +2101,7 @@ export async function getWorktreeCommits(worktreePath, options = {}) {
  * 获取指定 worktree 相对基准分支的领先/落后提交数
  * @param {string} worktreePath - worktree 绝对路径
  * @param {object} options
- * @param {string} [options.base] - 基准分支 (不传则自动检测: 优先主工作区分支，回退 origin/HEAD 指向，再回退 main/master)
+ * @param {string} [options.base] - 基准分支，缺省使用目标分支所属基准
  * @param {string} [options.ref] - 分支查看模式：统计该引用（而非 worktree 当前 HEAD）相对基准的领先/落后
  * @returns {Promise<object>} 基准可解析时 baseAvailable=true 且 ahead/behind 为数字；
  *          基准不可解析时不抛错，返回 baseAvailable=false 且 ahead/behind 为 null，由前端隐藏徽章
@@ -2086,12 +2111,6 @@ export async function getWorktreeAheadBehind(worktreePath, options = {}) {
   if (!worktreePath || !path.isAbsolute(worktreePath)) {
     throw Object.assign(new Error('worktree 路径必须为绝对路径'), { statusCode: 400 });
   }
-  if (options.base && (!/^[a-zA-Z0-9_/.-]+$/.test(options.base) || options.base.includes('..'))) {
-    throw Object.assign(new Error('base 参数包含非法字符'), { statusCode: 400 });
-  }
-  if (options.ref && (!/^[a-zA-Z0-9_/.-]+$/.test(options.ref) || options.ref.includes('..'))) {
-    throw Object.assign(new Error('ref 参数包含非法字符'), { statusCode: 400 });
-  }
   try {
     const stat = await fs.stat(worktreePath);
     if (!stat.isDirectory()) throw new Error('not a directory');
@@ -2099,96 +2118,7 @@ export async function getWorktreeAheadBehind(worktreePath, options = {}) {
     throw Object.assign(new Error('指定的 worktree 路径不存在'), { statusCode: 404 });
   }
 
-  // 1. 解析当前 worktree 分支与主工作区分支 (worktreeIndex===0 为主工作区)；
-  //    detached HEAD 时 porcelain 输出无 branch 行，worktreeBranch 保持 'HEAD'
-  const wtOutput = await runGit(worktreePath, ['worktree', 'list', '--porcelain']);
-  if (!wtOutput) {
-    throw new Error('无法读取 Worktree 列表');
-  }
-
-  const lines = wtOutput.split('\n');
-  const wtEntries = [];
-  let entry = null;
-  for (const line of lines) {
-    if (line.startsWith('worktree ')) {
-      if (entry) wtEntries.push(entry);
-      entry = { wtPath: line.slice(9).trim(), branch: 'HEAD' };
-    } else if (entry && line.startsWith('branch ')) {
-      entry.branch = line.slice(7).replace('refs/heads/', '').trim();
-    }
-  }
-  if (entry) wtEntries.push(entry);
-
-  // macOS 下 /tmp 是 /private/tmp 的符号链接，porcelain 输出的是注册时的真实路径，
-  // 直接用 path.resolve 比较会失配并把正常分支误判为 detached HEAD，须统一 realpath 后再比
-  let targetRealPath = worktreePath;
-  try {
-    targetRealPath = await fs.realpath(worktreePath);
-  } catch {}
-
-  let worktreeBranch = 'HEAD';
-  let mainBranch = '';
-  for (let i = 0; i < wtEntries.length; i++) {
-    let realPath = wtEntries[i].wtPath;
-    try {
-      realPath = await fs.realpath(realPath);
-    } catch {}
-    if (i === 0 && wtEntries[i].branch !== 'HEAD') {
-      mainBranch = wtEntries[i].branch;
-    }
-    if (realPath === targetRealPath) {
-      worktreeBranch = wtEntries[i].branch;
-    }
-  }
-
-  // 分支查看模式：统计指定 ref 而非 worktree 当前 HEAD。
-  // ref 为仓库级引用，在任何 worktree 路径下都可解析；无法解析时 404 而非返回全零计数
-  const targetRef = options.ref || 'HEAD';
-  if (options.ref) {
-    try {
-      await runGit(worktreePath, ['rev-parse', '--verify', `${options.ref}^{commit}`]);
-      worktreeBranch = options.ref;
-    } catch {
-      throw Object.assign(new Error('指定的分支不存在'), { statusCode: 404 });
-    }
-  }
-
-  // 2. 基准分支检测：与 getWorktreeCommits 相同的回退链
-  let base = options.base;
-  if (!base) {
-    // 优先使用当前仓库主工作区的分支，避免远程默认分支与本地主干不一致。
-    if (mainBranch) {
-      base = mainBranch;
-    } else {
-      try {
-        const symref = await runGit(worktreePath, ['symbolic-ref', 'refs/remotes/origin/HEAD']);
-        base = symref.split('/').pop() || 'main';
-      } catch {
-        try {
-          const branches = await runGit(worktreePath, ['branch', '--list']);
-          if (branches.includes('main')) base = 'main';
-          else if (branches.includes('master')) base = 'master';
-          else base = 'main';
-        } catch {
-          base = 'main';
-        }
-      }
-    }
-  }
-
-  // 3. 解析基准引用：依次尝试 base 与（非 origin/ 前缀时）origin/base，均失败时降级返回而非抛 500
-  const baseCandidates = [base, base.startsWith('origin/') ? null : `origin/${base}`].filter(Boolean);
-  let baseRef = null;
-  for (const candidate of baseCandidates) {
-    try {
-      await runGit(worktreePath, ['rev-parse', '--verify', candidate]);
-      baseRef = candidate;
-      break;
-    } catch {
-      // 继续尝试本地或远程的另一个同名基准引用
-    }
-  }
-
+  const { branch: worktreeBranch, base, baseRef, head: targetRef } = await resolveHistoryRefs(worktreePath, options);
   if (!baseRef) {
     return {
       ok: true,
@@ -2659,7 +2589,7 @@ export async function stashAction(worktreePath, action, extra = {}) {
       throw Object.assign(new Error('只能选择一个恢复目标'), { statusCode: 400 });
     }
     const sourceRoot = await runGit(worktreePath, ['rev-parse', '--show-toplevel']);
-    const worktrees = await getWorktrees(worktreePath);
+    const worktrees = await readWorktreeList(worktreePath);
     let targetPath = worktreePath;
     let createdWorktree = false;
     if (extra.targetWorktree) {
