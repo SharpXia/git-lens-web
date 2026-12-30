@@ -835,7 +835,6 @@ button:disabled {
   column-gap: inherit;
 }
 .wt-identity .wt-edit-btn { grid-column: 3; }
-.wt-identity .wt-lock-btn, .base-switch { min-width: 74px; }
 .wt-identity .wt-branch:last-child { grid-column: 1 / -1; }
 .wt-identity > :is(.badge, .base-switch), .wt-identity .item-header-row > :is(.wt-lock-btn, .badge) {
   grid-column: 2;
@@ -873,7 +872,7 @@ button:disabled {
 }
 .branch-summary > .badge { height: var(--h-lock); }
 .branch-summary .latest-commit { line-height: 16px; }
-.base-group .item-tags .badge, .base-group .item-base select, .base-group .wt-lock-btn,
+.base-group .item-tags .badge, .base-group .item-base select, .base-group :is(.wt-lock-btn, .base-switch),
 .base-group .wt-edit-btn, .base-group .branch-occupancy {
   height: var(--h-lock);
   border-radius: var(--radius-sm);
@@ -885,46 +884,30 @@ button:disabled {
   padding: 0 6px;
   line-height: calc(var(--h-lock) - 2px);
 }
-/* 轨道只表达开关状态，点击标签和滑块都操作同一个原生按钮。 */
-.base-group .base-switch {
+/* 锁和基准都是可直接切换的状态，两个入口共用尺寸、图标间距及未启用样式。 */
+.wt-lock-btn, .base-switch {
+  display: inline-grid;
+  grid-template-columns: auto 1fr;
   flex: none;
-  justify-content: space-between;
-  gap: 6px;
-  height: var(--h-lock);
-  padding: 0;
-  border-radius: var(--radius-sm);
-  border: 0;
+  min-width: 74px;
+  gap: 4px;
+  padding: 0 6px;
   background: transparent;
   color: var(--text-muted);
-  font-size: 11px;
-  line-height: 16px;
   white-space: nowrap;
 }
-.base-switch-track {
-  display: flex;
-  flex: none;
-  align-items: center;
-  width: 24px;
-  height: 14px;
-  padding: 2px;
-  border-radius: 999px;
-  background: var(--text-muted);
+:is(.wt-lock-btn, .base-switch):hover { color: var(--text-bright); }
+.wt-lock-btn.locked {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: var(--warning-border-soft);
 }
-.base-switch-thumb {
-  width: 10px;
-  height: 10px;
-  background: var(--on-accent);
-  border-radius: 50%;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 20%);
+.base-switch[aria-checked="true"] {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: var(--success-border-soft);
 }
-.base-switch[aria-checked="true"] { color: var(--success); }
-.base-switch[aria-checked="true"] .base-switch-track {
-  justify-content: flex-end;
-  background: var(--success);
-}
-.base-switch:hover .base-switch-track { box-shadow: 0 0 0 2px var(--border-strong); }
-.base-switch[aria-checked="true"]:hover .base-switch-track { box-shadow: 0 0 0 2px var(--success-soft); }
-.base-group .base-switch:focus-visible { outline-offset: 2px; }
+:is(.wt-lock-btn.locked, .base-switch[aria-checked="true"]):hover { border-color: currentColor; }
 .base-group .item-tags button:hover { border-color: currentColor; }
 .base-group .item-base { min-width: 0; max-width: 100%; }
 .base-group .item-base select {
@@ -2768,28 +2751,7 @@ button:disabled {
   background: var(--danger-soft);
   border-color: var(--danger);
 }
-/* 工作区标题行内的上锁开关和别名编辑按钮。 */
-.wt-lock-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  height: var(--h-lock);
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
-}
-.wt-lock-btn:hover { border-color: var(--border-strong); color: var(--text-bright); }
-.wt-lock-btn.locked {
-  background: var(--warning-soft);
-  color: var(--warning);
-  border-color: var(--warning-border-soft);
-}
+/* 工作区标题行内的别名编辑按钮。 */
 .wt-edit-btn {
   display: inline-flex;
   align-items: center;

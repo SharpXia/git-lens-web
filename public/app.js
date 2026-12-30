@@ -2121,12 +2121,14 @@
       row.querySelector('.item-tags').prepend(label);
     }
 
-    // 标签保持不变，让滑块位置与读屏状态使用同一份已确认的分支身份。
+    // 与上锁按钮共用徽标样式。读屏名称保持稳定，开关状态由已确认的分支身份提供。
     function baseSwitch(action, branch, checked) {
-      const tip = checked ? '关闭后该分支不再作为比较和清理基准' : '开启后将该分支作为比较和清理基准';
+      const tip = checked ? '点击取消基准身份' : '点击将该分支设为比较和清理基准';
       return `<button type="button" role="switch" class="base-switch" data-action="${action}" aria-checked="${checked}"
         aria-label="基准分支 · ${escapeHtml(branch)}" title="${tip}，不改变 Git 锁">
-        <span>基准分支</span><span class="base-switch-track" aria-hidden="true"><span class="base-switch-thumb"></span></span>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 22V4c5-5 11 5 16 0v10c-5 5-11-5-16 0"/>
+        </svg><span>${checked ? '基准分支' : '设为基准'}</span>
       </button>`;
     }
 
