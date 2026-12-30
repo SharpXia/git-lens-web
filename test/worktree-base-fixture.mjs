@@ -19,6 +19,12 @@ export async function createVersionFixture(root) {
   const sdk = path.join(root, 'task-sdk');
   const shared = path.join(root, 'unknown');
   const env = gitEnv(root);
+  // 用 Git 的实际记账时间重现跨天、同秒操作，无需依赖机器速度或等待下一秒。
+  let time = Math.floor(Date.now() / 1000);
+  function advanceClock(seconds = 10) {
+    time += seconds;
+    env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = `@${time} +0000`;
+  }
   async function git(cwd, ...args) {
     const { stdout } = await exec('git', args, { cwd, env });
     return stdout.trim();
@@ -50,5 +56,5 @@ export async function createVersionFixture(root) {
   await git(repo, 'branch', 'free/dev', 'release/dev');
   await git(repo, 'branch', 'free/stable', 'release/stable');
   await git(repo, 'branch', 'free/shared', rootHead);
-  return { repo, dev, stable, task, sdk, shared, rootHead, devHead, git, commit };
+  return { repo, dev, stable, task, sdk, shared, rootHead, devHead, git, commit, advanceClock };
 }

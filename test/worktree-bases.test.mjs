@@ -90,6 +90,83 @@ test('显式来源优先于提交距离，嵌套分支继承来源，误入其�
   assert.equal((await deleteBranch(repo, 'task/nested')).deleted, true);
 });
 
+test('裸 SHA 创建的 SDK 在基准交叉合并、回退和提前交付后仍对照稳定版最新提交', async t => {
+  const { root, repo, dev, stable, git, commit, advanceClock } = await setup(t);
+  const sdk = path.join(root, 'sdk-update');
+  const branch = 'maintenance/sdk';
+  const point = await git(stable, 'rev-parse', '--short=10', 'HEAD');
+  advanceClock();
+  await git(repo, 'worktree', 'add', '-qb', branch, sdk, point);
+  await commit(sdk, 'upgrade.txt', '升级 SDK');
+  advanceClock();
+  await commit(stable, 'after.txt', '稳定版推进');
+  await git(dev, 'merge', '-q', '--no-ff', 'release/stable', '-m', '开发版同步稳定版');
+  await git(dev, 'merge', '-q', '--no-ff', branch, '-m', '先交付给其它版本');
+  advanceClock();
+  await git(repo, 'branch', 'nested/sdk', branch);
+  const check = async () => {
+    const ctx = await getComparisonContext(repo);
+    for (const name of [branch, 'nested/sdk']) {
+      const info = await ctx.resolve(name);
+      assert.equal(info.baseBranch, 'release/stable');
+      assert.equal(info.baseWorktreePath, stable);
+      assert.equal(info.baseHead, await git(stable, 'rev-parse', 'HEAD'));
+      assert.equal(info.baseUncertain, false);
+    }
+    const cleanup = await getCleanupCandidates(repo);
+    assert.ok(!cleanup.worktrees.some(w => w.path === sdk));
+    assert.ok(!cleanup.branches.some(b => b.name === 'nested/sdk'));
+  };
+  await check();
+  const info = await getWorktreeAheadBehind(sdk);
+  assert.deepEqual([info.baseBranch, info.ahead, info.behind], ['release/stable', 1, 1]);
+  assert.deepEqual((await getWorktreeCommits(sdk)).commits.map(c => c.subject), ['升级 SDK']);
+  // 当前只有开发版还包含起点时，仍不能把已交付到开发版当成稳定版交付。
+  advanceClock();
+  await git(stable, 'reset', '--hard', `${point}^`);
+  await check();
+  advanceClock();
+  await git(stable, 'merge', '-q', '--ff-only', 'release/dev');
+  const cleanup = await getCleanupCandidates(repo);
+  assert.equal(cleanup.worktrees.find(w => w.path === sdk)?.baseBranch, 'release/stable');
+  assert.equal(cleanup.branches.find(b => b.name === 'nested/sdk')?.baseBranch, 'release/stable');
+});
+
+test('基准快进到相同提交后保持原归属，新建的同头分支依然待确认', async t => {
+  const { repo, dev, stable, git, advanceClock } = await setup(t);
+  const point = await git(dev, 'rev-parse', 'HEAD');
+  advanceClock();
+  await git(repo, 'branch', 'from-before', point);
+  advanceClock();
+  await git(stable, 'merge', '--no-ff', '-q', 'release/dev', '-m', '合并开发版');
+  await git(dev, 'merge', '-q', '--ff-only', 'release/stable');
+  advanceClock();
+  await git(repo, 'branch', 'from-after', await git(dev, 'rev-parse', 'HEAD'));
+  await git(repo, 'branch', 'from-shared', point);
+  const ctx = await getComparisonContext(repo);
+  assert.equal((await ctx.resolve('from-before')).baseWorktreePath, dev);
+  assert.equal((await ctx.resolve('from-after')).baseUncertain, true);
+  assert.equal((await ctx.resolve('from-shared')).baseUncertain, true);
+  await setBranchBase({ repoPath: repo, branch: 'from-before', baseBranch: 'main' });
+  assert.equal((await (await getComparisonContext(repo)).resolve('from-before')).baseBranch, 'main');
+});
+
+test('分支起点已合入其它版本时按第一父链识别，不能按侧线提交数量选版本', async t => {
+  const { root, repo, dev, stable, git, commit, advanceClock } = await setup(t);
+  const release = path.join(root, 'release');
+  advanceClock();
+  for (let i = 0; i < 4; i++) await commit(stable, `stable-${i}.txt`, `稳定版更新 ${i}`);
+  await git(repo, 'worktree', 'add', '-qb', 'integration', release, 'release/dev');
+  await git(release, 'merge', '--no-ff', '-q', 'release/stable', '-m', '集成分支同步稳定版');
+  const point = await git(release, 'rev-parse', 'HEAD');
+  advanceClock();
+  await git(repo, 'branch', 'after-sync', point);
+  assert.equal((await (await getComparisonContext(repo)).resolve('after-sync')).baseWorktreePath, dev);
+  advanceClock();
+  await git(stable, 'merge', '--ff-only', '-q', 'integration');
+  assert.equal((await (await getComparisonContext(repo)).resolve('after-sync')).baseWorktreePath, dev);
+});
+
 test('共同起点不猜测清理归属，手动指定跨工作区生效，解锁后失效且能恢复自动', async t => {
   const { repo, dev, shared, task, git } = await setup(t);
   const initial = await getCleanupCandidates(repo);
