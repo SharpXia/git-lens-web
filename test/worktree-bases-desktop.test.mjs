@@ -56,23 +56,53 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   const capture = async name => {
     if (artifactDir) await page.screenshot({ path: path.join(artifactDir, name + '.png') });
   };
+  const captureWorktree = async (branch, name) => {
+    if (!artifactDir) return;
+    // 从桌面渲染进程截取整条工作区，保留原始缩放和字体，便于核实锁和基准开关的实际位置。
+    const bounds = await page.evaluate(branch => {
+      const row = [...document.querySelectorAll('#wtList .list-item')].find(el => el.dataset.branch === branch);
+      row.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      const rect = row.getBoundingClientRect();
+      return { x: Math.floor(rect.x), y: Math.floor(rect.y), width: Math.ceil(rect.width), height: Math.ceil(rect.height) };
+    }, branch);
+    // 隐藏窗口滚动后，等待渲染进程提交新帧，避免原生截图仍读取滚动前的内容。
+    await page.screenshot();
+    const image = await app.evaluate(async ({ webContents }, area) => {
+      const contents = webContents.getAllWebContents().find(view => view.getURL().startsWith('http:'));
+      return (await contents.capturePage(area)).toDataURL();
+    }, bounds);
+    await fs.writeFile(path.join(artifactDir, name + '.png'), Buffer.from(image.split(',')[1], 'base64'));
+  };
   const checkControls = async () => {
     const layout = await page.evaluate(() => {
       const center = el => {
         const rect = el.getBoundingClientRect();
         return rect.top + rect.height / 2;
       };
-      const toggles = [...document.querySelectorAll('.wt-base-toggle')].filter(el => el.offsetWidth);
-      const errors = toggles.flatMap(button => ['span', 'svg', 'path'].map(selector =>
+      const toggles = [...document.querySelectorAll('.base-switch')].filter(el => el.offsetWidth);
+      const errors = toggles.flatMap(button => ['span', '.base-switch-track', '.base-switch-thumb'].map(selector =>
         Math.abs(center(button) - center(button.querySelector(selector)))));
+      const invalidSwitches = toggles.filter(button => {
+        const row = button.closest('.list-item');
+        const track = button.querySelector('.base-switch-track').getBoundingClientRect();
+        const thumb = button.querySelector('.base-switch-thumb').getBoundingClientRect();
+        const on = row.dataset.isBase === 'true';
+        return !button.matches('button[role="switch"]') || button.getAttribute('aria-checked') !== String(on)
+          || button.textContent.trim() !== '基准分支' || button.querySelector('svg, select') || button.hasAttribute('aria-haspopup')
+          || !button.getAttribute('aria-label')?.includes(row.dataset.branch) || !thumb.width
+          || track.right !== button.getBoundingClientRect().right
+          || (on ? thumb.right !== track.right - 2 : thumb.left !== track.left + 2);
+      }).map(button => button.outerHTML);
       const roleLayout = toggles.filter(button => button.dataset.action === 'wt-base-toggle').map(button => {
         const row = button.closest('.list-item');
         const lock = row.querySelector('.wt-lock-btn');
         const branch = row.querySelector('.wt-branch');
         const rect = button.getBoundingClientRect();
         return {
-          role: button.textContent.trim(), height: row.offsetHeight, tagsHeight: row.querySelector('.item-tags').offsetHeight,
-          rightOffset: rect.right - lock.getBoundingClientRect().right, centerOffset: center(button) - center(branch),
+          checked: button.getAttribute('aria-checked'), height: row.offsetHeight, tagsHeight: row.querySelector('.item-tags').offsetHeight,
+          widthOffset: rect.width - lock.getBoundingClientRect().width,
+          rightOffset: button.querySelector('.base-switch-track').getBoundingClientRect().right - lock.getBoundingClientRect().right,
+          centerOffset: center(button) - center(branch),
           overlap: rect.left < branch.getBoundingClientRect().right || rect.top < lock.getBoundingClientRect().bottom,
           cleanBase: row.dataset.isBase === 'true' && !row.querySelector('[data-action="wt-uncommitted-diff"]')
         };
@@ -83,10 +113,10 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
       const rect = selector => document.querySelector(selector).getBoundingClientRect();
       const paired = document.querySelector('.paired-groups') && innerWidth > 960;
       const groupOffsets = [];
-      const branchOffsets = toggles.filter(button => button.dataset.action === 'br-unset-base').map(button => {
+      const branchOffsets = toggles.filter(button => button.dataset.action === 'br-base-toggle').map(button => {
         const row = button.closest('.list-item');
         const top = row.querySelector('.branch-occupancy') || row.querySelector('.item-header-row');
-        return Math.max(Math.abs(top.getBoundingClientRect().right - button.getBoundingClientRect().right),
+        return Math.max(Math.abs(top.getBoundingClientRect().right - button.querySelector('.base-switch-track').getBoundingClientRect().right),
           Math.abs(center(button) - center(row.querySelector('.latest-commit'))));
       });
       if (paired) {
@@ -99,7 +129,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
         }
       }
       return {
-        count: toggles.length, error: Math.max(...errors), headerOffset: Math.max(...headerOffset), roleLayout,
+        count: toggles.length, error: Math.max(...errors), headerOffset: Math.max(...headerOffset), roleLayout, invalidSwitches,
         groupOffset: Math.max(0, ...groupOffsets), groupLines: groupOffsets.length,
         branchOffset: Math.max(0, ...branchOffsets),
         headerOverlap: rect('.theme-switcher').right > rect('.header-path').left,
@@ -108,8 +138,10 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
       };
     });
     assert.ok(layout.count > 0);
-    assert.equal(layout.error, 0, '两栏基准按钮的文字、SVG 和实际箭头路径都要垂直居中');
+    assert.deepEqual(layout.invalidSwitches, [], '基准开关须保持固定名称，滑块位置和读屏状态与实际身份一致');
+    assert.equal(layout.error, 0, '基准开关的文字、轨道和滑块都应垂直居中');
     for (const role of layout.roleLayout) {
+      assert.equal(role.widthOffset, 0, '锁和基准开关等宽');
       assert.equal(role.rightOffset, 0, '基准控件与上方的锁右边缘对齐');
       assert.equal(role.centerOffset, 0, '基准控件与分支名称垂直居中');
       assert.equal(role.overlap, false, '长分支名称不得遮挡基准控件或锁');
@@ -135,7 +167,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
     && document.getElementById('autoRefreshMeta').textContent.includes('上次同步'));
   await page.evaluate(() => {
     window.alert = msg => { window.lastNotice = msg; };
-    window.confirm = msg => { window.lastConfirm = msg; return true; };
+    window.confirm = msg => { window.lastConfirm = msg; return !window.cancelAction; };
   });
   const groups = (id = 'wtList') => page.evaluate(id => [...document.querySelectorAll(`#${id} .base-group`)]
     .map(group => [group.dataset.group, ...[...group.querySelectorAll('.list-item')].map(el => el.dataset.branch)]), id);
@@ -153,6 +185,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   assert.deepEqual(await metrics(), ['6', '1 / 0', '9', '2 / 0']);
   const initialLayout = await checkControls();
   assert.ok(initialLayout.groupLines >= 5);
+  assert.equal(initialLayout.count, 4, '两条基准分支的两个入口都使用开关');
   assert.equal(initialLayout.roleLayout.length, 2);
   t.diagnostic('两个锁定工作区的基准控件布局 ' + JSON.stringify(initialLayout.roleLayout));
   await capture('三个版本基准');
@@ -177,18 +210,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   assert.equal(await page.evaluate(() => document.querySelectorAll('#brList .list-item').length), 3);
   assert.deepEqual(await metrics(), ['2', '0 / 0', '3', '1 / 0']);
   await capture('按稳定版筛选');
-  if (artifactDir) {
-    // 直接从桌面渲染进程截取整条工作区，保留原始缩放和字体，便于核实锁、分支和箭头的实际位置。
-    const bounds = await page.evaluate(() => {
-      const rect = document.querySelector('#wtList [data-branch="release/stable"]').getBoundingClientRect();
-      return { x: Math.floor(rect.x), y: Math.floor(rect.y), width: Math.ceil(rect.width), height: Math.ceil(rect.height) };
-    });
-    const image = await app.evaluate(async ({ webContents }, area) => {
-      const contents = webContents.getAllWebContents().find(view => view.getURL().startsWith('http:'));
-      return (await contents.capturePage(area)).toDataURL();
-    }, bounds);
-    await fs.writeFile(path.join(artifactDir, '锁与基准分支.png'), Buffer.from(image.split(',')[1], 'base64'));
-  }
+  await captureWorktree('release/stable', '基准开启');
   await click('#createWorktreeBtn');
   await wait(() => document.querySelector('#createWtStartPointSelect').value === 'branch:release/stable');
   await click('[data-action="close-create-worktree-modal"]');
@@ -273,7 +295,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   await wait(sel => document.querySelector(sel)?.dataset.isBase === 'true', free);
   assert.ok((await groups('brList')).some(row => row[0] === 'free/dev'));
   assert.equal(await page.evaluate(sel => !!document.querySelector(sel + ' [data-action="br-del"]'), free), false);
-  await click(free + ' [data-action="br-unset-base"]');
+  await click(free + ' [data-action="br-base-toggle"]');
   await wait(sel => document.querySelector(sel)?.dataset.isBase === 'false', free);
   assert.ok(!(await groups('brList')).some(row => row[0] === 'free/dev'));
 
@@ -286,19 +308,53 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
     ['main', 'main'], ['release/dev', 'release/dev', 'task/A08', 'task/unknown'],
     ['release/stable', 'release/stable', 'task/sdk']
   ]);
-  const toggle = '#wtList [data-branch="release/dev"] [data-action="wt-base-toggle"]';
-  await click(toggle);
-  await wait(sel => document.querySelector(sel)?.getAttribute('aria-pressed') === 'false', toggle);
+  // 隔离实例默认跟随系统。切换到深色后复测同一条分支开、关时的布局。
+  await click('#themeModeBtn');
+  await click('#themeModeBtn');
+  await wait(() => !!document.querySelector('#themeModeBtn [data-mode-icon="dark"].is-active'));
   await checkControls();
+  await captureWorktree('release/dev', '深色基准开启');
+  const toggle = '#wtList [data-branch="release/dev"] [data-action="wt-base-toggle"]';
+  const branchToggle = '#brList [data-branch="release/dev"] [data-action="br-base-toggle"]';
+  const switchState = checked => wait(({ selectors, checked }) => {
+    return selectors.every(sel => document.querySelector(sel)?.getAttribute('aria-checked') === String(checked));
+  }, { selectors: [toggle, branchToggle], checked });
+  await page.evaluate(() => { window.cancelAction = true; });
+  await click(toggle);
+  await switchState(true);
+  assert.match(await page.evaluate(() => window.lastConfirm), /release\/dev.*取消基准身份/);
+  await page.evaluate(() => { window.cancelAction = false; });
+  await click(toggle + ' .base-switch-track');
+  await switchState(false);
+  const switchedOff = await checkControls();
+  assert.ok(switchedOff.roleLayout.some(role => role.checked === 'false'));
+  await captureWorktree('release/dev', '深色基准关闭');
   assert.ok(await page.evaluate(sel => document.querySelector(sel).textContent.includes('已加锁'), lock));
   assert.ok(await page.evaluate(() => document.querySelector('#wtList [data-branch="task/unknown"] .base-pending') !== null));
-  await click(toggle);
-  await wait(sel => document.querySelector(sel)?.getAttribute('aria-pressed') === 'true', toggle);
+  await click(branchToggle + ' span');
+  await switchState(true);
+  assert.equal(await page.evaluate(sel => document.querySelector(sel).value, choice), 'release/dev');
+  // 通过 Electron 的键盘事件验证原生按钮操作和分组移动后的焦点，不直接调用处理函数。
+  const pressSpace = () => app.evaluate(({ webContents }, prefix) => {
+    const view = webContents.getAllWebContents().find(contents => contents.getURL().startsWith(prefix));
+    view.focus();
+    view.sendInputEvent({ type: 'keyDown', keyCode: 'Space' });
+    view.sendInputEvent({ type: 'keyUp', keyCode: 'Space' });
+  }, hub.appPrefix);
+  await page.evaluate(sel => document.querySelector(sel).focus(), toggle);
+  await pressSpace();
+  await switchState(false);
+  assert.equal(await page.evaluate(sel => document.querySelector(sel) === document.activeElement, toggle), true);
+  await pressSpace();
+  await switchState(true);
+  assert.equal(await page.evaluate(sel => document.querySelector(sel) === document.activeElement, toggle), true);
   await click(lock);
   await wait(() => document.querySelector('#wtList [data-branch="release/dev"]')?.dataset.isBase === 'false');
+  assert.equal(await page.evaluate(sel => document.querySelector(sel) === null, branchToggle), true);
   assert.ok(await page.evaluate(() => document.querySelector('#wtList [data-branch="task/unknown"] .base-pending') !== null));
   await click(lock);
   await wait(() => document.querySelector('#wtList [data-branch="release/dev"]')?.dataset.isBase === 'true');
+  await switchState(true);
   assert.equal(await page.evaluate(sel => document.querySelector(sel).value, choice), 'release/dev');
   await change('#brList [data-branch="task/unknown"] select', '');
   await wait(sel => document.querySelector(sel).value === '', choice);
@@ -377,4 +433,12 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   await click('#brList [data-branch="free/stable"] [data-action="br-del"]');
   await wait(() => !document.querySelector('#brList [data-branch="free/stable"]'));
   assert.equal(await git(repo, 'branch', '--list', 'free/stable'), '');
+
+  await git(repo, 'switch', '-qc', 'task/change-primary', 'release/dev');
+  await change('#baseFilter', '');
+  await page.evaluate(() => refreshRepoItems());
+  assert.equal(await page.evaluate(() => {
+    const action = document.querySelector('[data-action="wt-primary"]');
+    return action?.textContent === '设为主基准' && !action.matches('[role="switch"]') && !action.querySelector('svg');
+  }), true, '设为主基准是一次性操作，不能显示开关或下拉箭头');
 });
