@@ -672,11 +672,6 @@ button:disabled {
 }
 .item-base .base-pending { color: var(--warning); }
 .list-item[data-is-base="true"] .item-name > span:first-child { color: var(--success); }
-.wt-base-toggle {
-  height: var(--h-lock);
-  cursor: pointer;
-}
-.wt-base-toggle:hover { border-color: currentColor; }
 .item-path-box {
   display: inline-flex;
   align-items: center;
@@ -840,9 +835,9 @@ button:disabled {
   column-gap: inherit;
 }
 .wt-identity .wt-edit-btn { grid-column: 3; }
-.wt-identity .wt-lock-btn { min-width: 74px; }
+.wt-identity .wt-lock-btn, .base-switch { min-width: 74px; }
 .wt-identity .wt-branch:last-child { grid-column: 1 / -1; }
-.wt-identity > .badge, .wt-identity .item-header-row > :is(.wt-lock-btn, .badge) {
+.wt-identity > :is(.badge, .base-switch), .wt-identity .item-header-row > :is(.wt-lock-btn, .badge) {
   grid-column: 2;
   justify-self: stretch;
   justify-content: center;
@@ -868,17 +863,16 @@ button:disabled {
 .wt-branch svg { color: var(--text-muted); }
 .base-group .item-tags { gap: 5px; min-width: 0; }
 .base-group .item-tags:empty { display: none; }
-/* 本地基准分支也将身份放在“已检出”下方，与提交摘要共用第二行。 */
-#brList [data-is-base="true"] .item-main {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) max-content;
+/* 关闭后仍可在已加锁的分支行重新开启，比较对象选择器沿用独立的下拉控件。 */
+.branch-summary {
+  display: flex;
   align-items: center;
-  align-content: start;
-  column-gap: 8px;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
-#brList [data-is-base="true"] .item-header-row { grid-column: 1 / -1; }
-#brList [data-is-base="true"] .item-tags { grid-area: 2 / 2; }
-#brList [data-is-base="true"] .latest-commit { grid-area: 2 / 1; }
+.branch-summary > .badge { height: var(--h-lock); }
+.branch-summary .latest-commit { line-height: 16px; }
 .base-group .item-tags .badge, .base-group .item-base select, .base-group .wt-lock-btn,
 .base-group .wt-edit-btn, .base-group .branch-occupancy {
   height: var(--h-lock);
@@ -891,14 +885,46 @@ button:disabled {
   padding: 0 6px;
   line-height: calc(var(--h-lock) - 2px);
 }
-.base-group .badge.wt-base-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
+/* 轨道只表达开关状态，点击标签和滑块都操作同一个原生按钮。 */
+.base-group .base-switch {
+  flex: none;
+  justify-content: space-between;
+  gap: 6px;
+  height: var(--h-lock);
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
   line-height: 16px;
+  white-space: nowrap;
 }
-.wt-base-toggle svg { display: block; flex: none; }
+.base-switch-track {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 24px;
+  height: 14px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--text-muted);
+}
+.base-switch-thumb {
+  width: 10px;
+  height: 10px;
+  background: var(--on-accent);
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 20%);
+}
+.base-switch[aria-checked="true"] { color: var(--success); }
+.base-switch[aria-checked="true"] .base-switch-track {
+  justify-content: flex-end;
+  background: var(--success);
+}
+.base-switch:hover .base-switch-track { box-shadow: 0 0 0 2px var(--border-strong); }
+.base-switch[aria-checked="true"]:hover .base-switch-track { box-shadow: 0 0 0 2px var(--success-soft); }
+.base-group .base-switch:focus-visible { outline-offset: 2px; }
 .base-group .item-tags button:hover { border-color: currentColor; }
 .base-group .item-base { min-width: 0; max-width: 100%; }
 .base-group .item-base select {

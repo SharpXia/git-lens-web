@@ -1903,6 +1903,8 @@
       if (pending.length) groups.set(':pending', pending);
       const showHeaders = groups.size > 1 || pending.length > 0;
       const previous = new Map([...container.children].map(el => [el.dataset.group, el]));
+      // 两侧共用锁定分支的开关。即使工作区被搜索隐藏，分支仍能显示和切换当前状态。
+      const locked = !isWorktree && new Map(currentWorktrees.filter(w => w.canToggleBase).map(w => [w.branch, w]));
       const rows = new Map();
       if (reuse) {
         for (const row of container.querySelectorAll('.list-item')) rows.set(row.id, row);
@@ -1950,9 +1952,13 @@
           section.dataset.sameMembers = String(sameMembers);
           members.sort(sameMembers ? (a, b) => order.get(a.name) - order.get(b.name) : compareBranches);
         }
-        const nodes = members.map(item => isWorktree
-          ? rows.get(worktreeDomId(item.path)) || createWorktreeItemDom(item)
-          : rows.get(branchDomId(item.name)) || createBranchItemDom(item, currentMainBranch));
+        const nodes = members.map(item => {
+          if (isWorktree) return rows.get(worktreeDomId(item.path)) || createWorktreeItemDom(item);
+          const row = rows.get(branchDomId(item.name));
+          const wt = locked.get(item.name);
+          // 单独切换锁、移动目录时分支数据可能完全没变，避免复用旧的工作区绑定。
+          return row && row.dataset.lockPath === (wt?.path || '') ? row : createBranchItemDom(item, currentMainBranch, wt);
+        });
         syncOverviewChildren(section.lastElementChild, nodes);
         sections.push(section);
       }
@@ -2074,7 +2080,7 @@
           missing.disabled = true;
           select.add(missing);
         }
-        if (!item.path) select.add(new Option('将此分支设为基准', ':base'));
+        if (!item.path) select.add(new Option(row.dataset.lockPath ? '固定为基准（解锁后保留）' : '将此分支设为基准', ':base'));
         select.value = item.baseOverride || '';
         select.addEventListener('change', async () => {
           if (select.value === ':base') {
@@ -2115,9 +2121,13 @@
       row.querySelector('.item-tags').prepend(label);
     }
 
-    // 折角图形以视口中心为对称中心，不依赖字体中下拉字符的基线和留白。
-    function baseToggleLabel(label) {
-      return `<span>${escapeHtml(label)}</span><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25 6 7.75 9.5 4.25"/></svg>`;
+    // 标签保持不变，让滑块位置与读屏状态使用同一份已确认的分支身份。
+    function baseSwitch(action, branch, checked) {
+      const tip = checked ? '关闭后该分支不再作为比较和清理基准' : '开启后将该分支作为比较和清理基准';
+      return `<button type="button" role="switch" class="base-switch" data-action="${action}" aria-checked="${checked}"
+        aria-label="基准分支 · ${escapeHtml(branch)}" title="${tip}，不改变 Git 锁">
+        <span>基准分支</span><span class="base-switch-track" aria-hidden="true"><span class="base-switch-thumb"></span></span>
+      </button>`;
     }
 
     /* 只重建发生变化的工作区条目，保留其它条目的交互状态。 */
@@ -2143,12 +2153,11 @@
         } else {
           lockTool = '<span class="badge badge-success">主工作区</span>';
           if (wt.branch && wt.existsOnDisk) {
-            baseTool = `<button type="button" data-action="wt-primary" class="badge wt-base-toggle" title="修改本应用默认的主基准分支">${baseToggleLabel('设为主基准')}</button>`;
+            baseTool = '<button type="button" data-action="wt-primary" class="badge" title="修改本应用默认的主基准分支">设为主基准</button>';
           }
         }
       } else if (wt.canToggleBase) {
-        const tip = wt.isBase ? '取消该分支的基准身份，保留 Git 锁' : '将该锁定分支设为比较和清理基准';
-        baseTool = `<button type="button" data-action="wt-base-toggle" aria-pressed="${wt.isBase}" class="badge wt-base-toggle${wt.isBase ? ' badge-success' : ''}" title="${tip}">${baseToggleLabel(wt.isBase ? '基准分支' : '设为基准')}</button>`;
+        baseTool = baseSwitch('wt-base-toggle', wt.branch, isBase);
       } else if (wt.isBase) {
         baseTool = `<span class="badge badge-success">${wt.branch === currentMainBranch ? '主基准' : '基准分支'}</span>`;
       }
@@ -2231,17 +2240,19 @@
       return div;
     }
 
-    function createBranchItemDom(b, mainBranch) {
+    function createBranchItemDom(b, mainBranch, lockedWorktree) {
       const div = document.createElement('div');
       div.className = 'list-item';
       div.id = 'br-item-' + encodeURIComponent(b.name).replace(/%/g, '_');
+      div.dataset.lockPath = lockedWorktree?.path || '';
 
       const baseName = escapeHtml(b.baseBranch || mainBranch);
       const isBase = b.isMain || b.isBase;
       const tags = [];
-      if (b.isMain) tags.push('<span class="badge badge-success">主基准</span>');
-      else if (b.isBase) tags.push(`<button type="button" class="badge badge-success wt-base-toggle" data-action="br-unset-base" title="取消此分支的基准身份，保留 Git 锁">${baseToggleLabel('基准分支')}</button>`);
-      else if (b.isProtected) tags.push('<span class="badge">保护分支</span>');
+      let baseTool = '';
+      if (b.isMain) baseTool = '<span class="badge badge-success">主基准</span>';
+      else if (b.isBase || lockedWorktree) baseTool = baseSwitch('br-base-toggle', b.name, b.isBase);
+      if (b.isProtected && !isBase) tags.push('<span class="badge">保护分支</span>');
       const lastInfo = [b.relativeTime, b.author, b.subject].filter(Boolean).map(escapeHtml).join(' · ');
       if (!isBase && b.isMerged && !b.baseUncertain) {
         tags.push(`<span class="badge" title="已合入 ${baseName}">${b.isDirectlyMerged ? '已合入基准' : '内容已合入基准'}</span>`);
@@ -2264,7 +2275,10 @@
             ${b.inUseByWorktree ? '<span class="badge badge-muted branch-occupancy" title="已被工作区检出">已检出</span>' : ''}
           </div>
           <div class="item-tags">${tags.join(' ')}</div>
-          <div class="item-desc latest-commit" title="${lastInfo}">${lastInfo}</div>
+          <div class="branch-summary">
+            <div class="item-desc latest-commit" title="${lastInfo}">${lastInfo}</div>
+            ${baseTool}
+          </div>
           ${b.redundancyReason ? `<div class="item-alert">${escapeHtml(b.redundancyReason)}${b.isStaleOnly ? ' <span class="stale-delete-hint">（谨慎删除）</span>' : ''}</div>` : ''}
           ${b.historicalIntegration && b.historicalIntegration.currentDifferencePaths.length
             ? `<div class="item-desc" title="${escapeHtml(b.historicalIntegration.currentDifferencePaths.join('\n'))}">历史整合提交后仍有 ${b.historicalIntegration.currentDifferencePaths.length} 个差异文件，均可由后续基准分支提交解释（悬停查看路径）。</div>`
@@ -2283,7 +2297,8 @@
       // 事件闭包直引 b 对象，分支名不再经内联字符串往返（CSP 迁移）
       bindActions(div, {
         'br-open-commits': () => openBranchCommitsDrawer(b.name),
-        'br-unset-base': (el) => changeBranchRole(b.name, 'regular', el),
+        'br-base-toggle': (el) => lockedWorktree
+          ? toggleWorktreeBase(lockedWorktree, el) : changeBranchRole(b.name, 'regular', el),
         'br-diff-vs-main': () => viewBranchDiffAgainstBase(b.name),
         'br-del': () => delBranch(b)
       });
@@ -7109,6 +7124,8 @@
       const enabled = !wt.isBase;
       const action = enabled ? '设为基准' : '取消基准身份';
       if (!confirm(`确认将「${wt.branch}」${action}吗？\n保留 Git 锁，重新计算派生分支的比较和清理对象。`)) return;
+      // 分组变化会重建行。键盘操作后让焦点跟随原开关，等待期间另选控件则不抢焦点。
+      const focusedRow = button.matches(':focus-visible') && button.closest('.list-item')?.id;
       button.disabled = true;
       try {
         const res = await fetch('/api/worktree-base', {
@@ -7124,6 +7141,9 @@
         notifyRequestFailure(err, '修改基准失败：' + toDisplayErrorMessage(err, '无法连接本地服务'));
       } finally {
         button.disabled = false;
+        if (focusedRow && repo === currentRepo && document.activeElement === document.body) {
+          document.getElementById(focusedRow)?.querySelector('.base-switch')?.focus();
+        }
       }
     }
 
