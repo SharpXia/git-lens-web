@@ -4,10 +4,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createQaRoot, makeRunId } from '../scripts/qa/fixtures.mjs';
 import { createVersionFixture } from './worktree-base-fixture.mjs';
+import { createBaseBranchScope } from '../src/base-branch-store.js';
 import {
   inspectRepository, getComparisonContext, getCleanupCandidates, verifyCleanupCandidate,
   deleteBranch, createWorktree, checkBranchExists, setWorktreeBase, getWorktreeCommits, getWorktreeAheadBehind, getRefDiff, setBranchBase,
-  annotateDeliveredViaBranches, annotateDeliveredViaWorktrees, setWorktreeLock
+  annotateDeliveredViaBranches, annotateDeliveredViaWorktrees, setWorktreeLock, setBranchRole, renameWorktreeDirectory
 } from '../src/git-inspector.js';
 import { listLocalBranches, listRemoteBranches, deleteLocalBranch } from '../src/remote-branch-service.js';
 
@@ -151,6 +152,22 @@ test('基准快进到相同提交后保持原归属，新建的同头分支依�
   assert.equal((await (await getComparisonContext(repo)).resolve('from-before')).baseBranch, 'main');
 });
 
+test('无关基准的 reflog 过期时仍以其余版本创建时的位置为准', async t => {
+  const { repo, stable, dev, git, advanceClock } = await setup(t);
+  const point = await git(stable, 'rev-parse', 'HEAD');
+  advanceClock();
+  await git(repo, 'branch', 'before-sync', point);
+  advanceClock();
+  await git(dev, 'merge', '-q', '--no-ff', 'release/stable', '-m', '合并稳定版');
+  await git(stable, 'reset', '--hard', point + '^');
+  // 丢失主线日志不应把当时指向起点的稳定版误判为后来同步的开发版。
+  await git(repo, 'reflog', 'expire', '--expire=all', 'refs/heads/main');
+  const decision = await (await getComparisonContext(repo)).resolve('before-sync');
+  assert.equal(decision.baseBranch, 'release/stable');
+  assert.equal(decision.baseSource, 'fork-time');
+  assert.ok(!(await getCleanupCandidates(repo)).branches.some(b => b.name === 'before-sync'));
+});
+
 test('分支起点已合入其它版本时按第一父链识别，不能按侧线提交数量选版本', async t => {
   const { root, repo, dev, stable, git, commit, advanceClock } = await setup(t);
   const release = path.join(root, 'release');
@@ -165,6 +182,94 @@ test('分支起点已合入其它版本时按第一父链识别，不能按侧�
   advanceClock();
   await git(stable, 'merge', '--ff-only', '-q', 'integration');
   assert.equal((await (await getComparisonContext(repo)).resolve('after-sync')).baseWorktreePath, dev);
+});
+
+test('主目录和锁定目录换分支后基准留在原分支，重开实例、跨目录检出也不漂移', async t => {
+  const { root, repo, dev, stable, sdk, git } = await setup(t);
+  const config = path.join(root, 'config');
+  const originalConfig = await git(repo, 'config', '--local', '--list');
+  const initial = await createBaseBranchScope(config)(() => getComparisonContext(repo));
+  assert.equal((await initial.resolve('task/sdk')).baseWorktreePath, stable);
+  assert.equal(await git(repo, 'config', '--local', '--list'), originalConfig);
+  await git(stable, 'switch', '-qc', 'task/from-dev', 'release/dev');
+  await git(repo, 'switch', '-qc', 'task/from-stable', 'release/stable');
+  const resumed = createBaseBranchScope(config);
+  await resumed(async () => {
+    const { mainBranch, worktrees, branches } = await inspectRepository(dev);
+    assert.equal(mainBranch, 'main');
+    assert.deepEqual(branches.filter(b => b.isBase).map(b => b.name), ['main', 'release/dev', 'release/stable']);
+    const main = worktrees.find(w => w.path === repo);
+    assert.deepEqual([main.isMain, main.isBase, main.baseBranch, main.isSafeToRemove], [true, false, 'release/stable', false]);
+    const switched = worktrees.find(w => w.path === stable);
+    assert.deepEqual([switched.isLocked, switched.isBase, switched.baseBranch], [true, false, 'release/dev']);
+    const task = worktrees.find(w => w.path === sdk);
+    assert.deepEqual([task.baseBranch, task.baseWorktreePath, task.aheadCount, task.behindCount], ['release/stable', null, 1, 1]);
+    assert.equal((await getWorktreeCommits(sdk)).base, 'release/stable');
+    const diff = await getRefDiff(repo, { kind: 'branch', value: task.baseBranch }, { kind: 'worktree', value: sdk });
+    assert.deepEqual(diff.files.map(f => f.filePath), ['sdk.txt']);
+    assert.ok(!(await getCleanupCandidates(repo)).branches.some(b => b.name === 'release/stable'));
+    await assert.rejects(deleteBranch(repo, 'release/stable', true), { statusCode: 409 });
+    await assert.rejects(deleteLocalBranch({ repoPath: repo, branch: 'release/stable', force: true }), { statusCode: 409 });
+    await assert.rejects(setBranchRole({ repoPath: repo, branch: 'release/dev', role: 'primary' }), { statusCode: 409 });
+    await git(dev, 'switch', '-q', 'release/stable');
+    const next = await getComparisonContext(stable);
+    assert.equal((await next.resolve('task/sdk')).baseWorktreePath, dev);
+    assert.equal((await next.resolve('task/A08')).baseWorktreePath, null);
+    assert.equal((await next.resolve('task/A08')).baseBranch, 'release/dev');
+    await setBranchRole({ repoPath: repo, branch: 'task/from-stable', role: 'primary' });
+    assert.equal((await getComparisonContext(repo)).mainBranch, 'task/from-stable');
+  });
+  assert.equal(await git(repo, 'config', '--local', '--list'), originalConfig);
+  const another = await createBaseBranchScope(path.join(root, 'other'))(() => getComparisonContext(repo));
+  assert.equal(another.bases.some(b => b.branch === 'release/dev'), false);
+});
+
+test('未检出分支也可独立设为基准，取消后原手选回到待确认', async t => {
+  const { repo, shared, git } = await setup(t);
+  const branch = 'free/dev';
+  const change = role => setBranchRole({ repoPath: repo, branch, role });
+  await change('base');
+  await setBranchBase({ repoPath: repo, branch: 'task/unknown', baseBranch: branch });
+  const a = await getComparisonContext(shared);
+  assert.equal((await a.resolve(branch)).isBase, true);
+  assert.equal((await a.resolve('task/unknown')).baseWorktreePath, null);
+  assert.equal((await a.resolve('task/unknown')).baseBranch, branch);
+  const preview = await getCleanupCandidates(repo);
+  assert.ok(!preview.branches.some(b => b.name === branch));
+  const candidate = preview.worktrees.find(w => w.path === shared);
+  assert.equal(candidate.baseBranch, branch);
+  await change('regular');
+  assert.equal((await (await getComparisonContext(repo)).resolve('task/unknown')).baseSource, 'missing');
+  await assert.rejects(verifyCleanupCandidate(repo, candidate), { statusCode: 409 });
+  await assert.rejects(setBranchRole({ repoPath: repo, branch: 'main', role: 'regular' }), { statusCode: 409 });
+  await assert.rejects(setBranchRole({ repoPath: repo, branch: 'HEAD~2', role: 'base' }), { statusCode: 404 });
+  assert.ok(!(await git(repo, 'config', '--local', '--list')).includes('gitlensuseasbase'));
+});
+
+test('锁定目录切换到任务再改名时，自动基准仍指向最初的版本分支', async t => {
+  const { repo, stable, git } = await setup(t);
+  await getComparisonContext(repo);
+  await git(stable, 'switch', '-qc', 'task/moved', 'release/dev');
+  const { to } = await renameWorktreeDirectory({ repoPath: repo, worktreePath: stable, newName: 'stable-moved' });
+  const ctx = await getComparisonContext(repo);
+  assert.equal(ctx.worktrees.find(w => w.path === to).isLocked, true);
+  assert.equal((await ctx.resolve('task/moved')).baseBranch, 'release/dev');
+  assert.equal((await ctx.resolve('task/sdk')).baseBranch, 'release/stable');
+  assert.equal((await ctx.resolve('release/stable')).isBase, true);
+});
+
+test('基准仅由本地分支提供时，按当前 HEAD 新建工作区也留下确切来源', async t => {
+  const { root, repo, dev, stable, git } = await setup(t);
+  await git(repo, 'worktree', 'unlock', dev);
+  await git(repo, 'worktree', 'unlock', stable);
+  await git(repo, 'branch', 'version-copy', 'main');
+  await setBranchRole({ repoPath: repo, branch: 'version-copy', role: 'base' });
+  await createWorktree({
+    repoPath: repo, worktreePath: path.join(root, 'from-main'), branchName: 'task/explicit', branchMode: 'new'
+  });
+  const info = await (await getComparisonContext(repo)).resolve('task/explicit');
+  assert.equal(info.baseBranch, 'main');
+  assert.equal(info.baseSource, 'fork');
 });
 
 test('共同起点不猜测清理归属，手动指定跨工作区生效，解锁后失效且能恢复自动', async t => {
@@ -330,7 +435,18 @@ test('主区游离时仍可按锁定版本识别，不能把主区路径当作�
   await git(repo, 'checkout', '-q', '--detach');
   await git(repo, 'worktree', 'unlock', stable);
   const ctx = await getComparisonContext(repo);
-  assert.deepEqual(ctx.bases.map(w => w.path), [dev]);
+  assert.deepEqual(ctx.bases.map(b => [b.branch, b.path]), [['main', null], ['release/dev', dev]]);
   assert.equal((await ctx.resolve('task/A08')).baseWorktreePath, dev);
   assert.equal((await ctx.resolve('main')).baseWorktreePath, null);
+  // 第一次检查游离的主目录后，再检出任务分支不能将该任务提升为主基准。
+  await git(repo, 'switch', '-qc', 'task/after-detach', 'release/dev');
+  const next = await getComparisonContext(dev);
+  assert.equal(next.mainBranch, 'main');
+  assert.equal((await next.resolve('task/after-detach')).baseBranch, 'release/dev');
+  await git(repo, 'branch', '-D', '--', 'main');
+  const lost = await getComparisonContext(repo);
+  assert.equal(lost.bases.some(b => b.branch === 'task/after-detach'), false);
+  assert.equal((await lost.resolve('task/after-detach')).baseBranch, 'release/dev');
+  await setBranchRole({ repoPath: repo, branch: 'task/after-detach', role: 'primary' });
+  assert.equal((await getComparisonContext(repo)).mainBranch, 'task/after-detach');
 });

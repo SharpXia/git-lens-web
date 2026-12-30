@@ -56,6 +56,74 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   const capture = async name => {
     if (artifactDir) await page.screenshot({ path: path.join(artifactDir, name + '.png') });
   };
+  const checkControls = async () => {
+    const layout = await page.evaluate(() => {
+      const center = el => {
+        const rect = el.getBoundingClientRect();
+        return rect.top + rect.height / 2;
+      };
+      const toggles = [...document.querySelectorAll('.wt-base-toggle')].filter(el => el.offsetWidth);
+      const errors = toggles.flatMap(button => ['span', 'svg', 'path'].map(selector =>
+        Math.abs(center(button) - center(button.querySelector(selector)))));
+      const roleLayout = toggles.filter(button => button.dataset.action === 'wt-base-toggle').map(button => {
+        const row = button.closest('.list-item');
+        const lock = row.querySelector('.wt-lock-btn');
+        const branch = row.querySelector('.wt-branch');
+        const rect = button.getBoundingClientRect();
+        return {
+          role: button.textContent.trim(), height: row.offsetHeight, tagsHeight: row.querySelector('.item-tags').offsetHeight,
+          rightOffset: rect.right - lock.getBoundingClientRect().right, centerOffset: center(button) - center(branch),
+          overlap: rect.left < branch.getBoundingClientRect().right || rect.top < lock.getBoundingClientRect().bottom,
+          cleanBase: row.dataset.isBase === 'true' && !row.querySelector('[data-action="wt-uncommitted-diff"]')
+        };
+      });
+      const rows = [...document.querySelectorAll('.base-group .list-item')].filter(el => el.offsetWidth);
+      const widths = new Set(rows.flatMap(row => [...row.querySelectorAll('.item-actions button')].map(el => el.offsetWidth)));
+      const headerOffset = rows.map(row => Math.abs(center(row.querySelector('.item-header-row')) - center(row.querySelector('.item-actions button'))));
+      const rect = selector => document.querySelector(selector).getBoundingClientRect();
+      const paired = document.querySelector('.paired-groups') && innerWidth > 960;
+      const groupOffsets = [];
+      const branchOffsets = toggles.filter(button => button.dataset.action === 'br-unset-base').map(button => {
+        const row = button.closest('.list-item');
+        const top = row.querySelector('.branch-occupancy') || row.querySelector('.item-header-row');
+        return Math.max(Math.abs(top.getBoundingClientRect().right - button.getBoundingClientRect().right),
+          Math.abs(center(button) - center(row.querySelector('.latest-commit'))));
+      });
+      if (paired) {
+        const left = document.querySelectorAll('#wtList .base-group-heading');
+        const right = document.querySelectorAll('#brList .base-group-heading');
+        left.forEach((button, i) => groupOffsets.push(Math.abs(center(button) - center(right[i]))));
+        for (const row of document.querySelectorAll('#wtList .paired-rows .list-item')) {
+          const other = [...document.querySelectorAll('#brList .paired-rows .list-item')].find(b => b.dataset.branch === row.dataset.branch);
+          groupOffsets.push(Math.abs(center(row) - center(other)));
+        }
+      }
+      return {
+        count: toggles.length, error: Math.max(...errors), headerOffset: Math.max(...headerOffset), roleLayout,
+        groupOffset: Math.max(0, ...groupOffsets), groupLines: groupOffsets.length,
+        branchOffset: Math.max(0, ...branchOffsets),
+        headerOverlap: rect('.theme-switcher').right > rect('.header-path').left,
+        fieldOffset: Math.abs(rect('#repoPickerWrapper').left - rect('#baseFilter').left),
+        widths: widths.size, overflow: rows.filter(row => row.scrollWidth > row.clientWidth).map(row => row.dataset.branch)
+      };
+    });
+    assert.ok(layout.count > 0);
+    assert.equal(layout.error, 0, '两栏基准按钮的文字、SVG 和实际箭头路径都要垂直居中');
+    for (const role of layout.roleLayout) {
+      assert.equal(role.rightOffset, 0, '基准控件与上方的锁右边缘对齐');
+      assert.equal(role.centerOffset, 0, '基准控件与分支名称垂直居中');
+      assert.equal(role.overlap, false, '长分支名称不得遮挡基准控件或锁');
+      if (role.cleanBase) assert.equal(role.tagsHeight, 0, '无修改的基准工作区不应多占一行');
+    }
+    assert.equal(layout.headerOffset, 0, '标题和首个操作按钮应共用水平中线');
+    assert.equal(layout.groupOffset, 0, '两栏基准标题和一一对应的检出分支行需要对齐');
+    assert.equal(layout.branchOffset, 0, '本地分支的基准按钮与已检出标记右对齐，和摘要共用一行');
+    assert.equal(layout.headerOverlap, false, '路径不得遮挡主题开关');
+    assert.equal(layout.fieldOffset, 0, '仓库和基准选择器左边缘应对齐');
+    assert.equal(layout.widths, 1, '操作按钮必须等宽');
+    assert.deepEqual(layout.overflow, [], '长分支名、路径和工具按钮不得撑开列表');
+    return layout;
+  };
   const chooseRef = (side, label, prefix = 'diff') => page.evaluate(({ side, label, prefix }) => {
     document.querySelector('#' + prefix + side + 'PickerTrigger').click();
     const rows = document.querySelectorAll('#' + prefix + side + 'PickerList .repo-item');
@@ -69,29 +137,75 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
     window.alert = msg => { window.lastNotice = msg; };
     window.confirm = msg => { window.lastConfirm = msg; return true; };
   });
-  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#wtList .list-item')]
-    .slice(0, 3).map(el => [el.dataset.branch, el.dataset.isBase, !!el.querySelector('[data-action="wt-remove"]')])),
+  const groups = (id = 'wtList') => page.evaluate(id => [...document.querySelectorAll(`#${id} .base-group`)]
+    .map(group => [group.dataset.group, ...[...group.querySelectorAll('.list-item')].map(el => el.dataset.branch)]), id);
+  assert.deepEqual(await groups(), [
+    ['main', 'main'], ['release/dev', 'release/dev', 'task/A08'],
+    ['release/stable', 'release/stable', 'task/sdk'], [':pending', 'task/unknown']
+  ]);
+  assert.deepEqual((await groups('brList')).map(group => group[0]), ['main', 'release/dev', 'release/stable', ':pending']);
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#wtList .list-item[data-is-base="true"]')]
+    .map(el => [el.dataset.branch, el.dataset.isBase, !!el.querySelector('[data-action="wt-remove"]')])),
   [['main', 'true', false], ['release/dev', 'true', false], ['release/stable', 'true', false]]);
   assert.ok(await page.evaluate(() => document.querySelector('#wtList [data-branch="task/unknown"] .base-pending').textContent.includes('待确认')));
   const metrics = () => page.evaluate(() => ['mTotalWt', 'mStaleWt', 'mTotalBr', 'mRedundantBr']
     .map(id => document.getElementById(id).textContent));
   assert.deepEqual(await metrics(), ['6', '1 / 0', '9', '2 / 0']);
+  const initialLayout = await checkControls();
+  assert.ok(initialLayout.groupLines >= 5);
+  assert.equal(initialLayout.roleLayout.length, 2);
+  t.diagnostic('两个锁定工作区的基准控件布局 ' + JSON.stringify(initialLayout.roleLayout));
   await capture('三个版本基准');
+  const devHeading = '#wtList [data-group="release/dev"] .base-group-heading';
+  await click(devHeading);
+  await page.evaluate(() => refreshRepoItems());
+  assert.equal(await page.evaluate(sel => document.querySelector(sel).getAttribute('aria-expanded'), devHeading), 'false');
+  assert.equal(await page.evaluate(() => document.querySelector('#brList [data-group="release/dev"] .base-group-heading').getAttribute('aria-expanded')), 'false');
+  const search = value => page.evaluate(value => {
+    const input = document.querySelector('#searchInput');
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }, value);
+  await search('task/A08');
+  assert.deepEqual(await groups(), [['release/dev', 'task/A08']]);
+  assert.equal(await page.evaluate(sel => document.querySelector(sel).getAttribute('aria-expanded'), devHeading), 'true');
+  assert.equal(await page.evaluate(() => document.querySelector('#wtCountBadge').textContent), '1 / 6 个');
+  await search('');
   await change('#baseFilter', 'release/stable');
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#wtList .list-item')].map(el => el.dataset.branch)),
     ['release/stable', 'task/sdk']);
   assert.equal(await page.evaluate(() => document.querySelectorAll('#brList .list-item').length), 3);
   assert.deepEqual(await metrics(), ['2', '0 / 0', '3', '1 / 0']);
   await capture('按稳定版筛选');
+  if (artifactDir) {
+    // 直接从桌面渲染进程截取整条工作区，保留原始缩放和字体，便于核实锁、分支和箭头的实际位置。
+    const bounds = await page.evaluate(() => {
+      const rect = document.querySelector('#wtList [data-branch="release/stable"]').getBoundingClientRect();
+      return { x: Math.floor(rect.x), y: Math.floor(rect.y), width: Math.ceil(rect.width), height: Math.ceil(rect.height) };
+    });
+    const image = await app.evaluate(async ({ webContents }, area) => {
+      const contents = webContents.getAllWebContents().find(view => view.getURL().startsWith('http:'));
+      return (await contents.capturePage(area)).toDataURL();
+    }, bounds);
+    await fs.writeFile(path.join(artifactDir, '锁与基准分支.png'), Buffer.from(image.split(',')[1], 'base64'));
+  }
   await click('#createWorktreeBtn');
   await wait(() => document.querySelector('#createWtStartPointSelect').value === 'branch:release/stable');
   await click('[data-action="close-create-worktree-modal"]');
   await click('#wtList [data-branch="task/sdk"] [data-action="wt-diff-vs-main"]');
   await wait(() => document.querySelector('#diffResultsContainer .diff-file-path')?.textContent.includes('sdk.txt'));
   assert.deepEqual(await page.evaluate(() => [document.querySelector('#diffBaseSelect').value, document.querySelector('#diffTargetSelect').value]),
-    ['worktree:' + stable, 'worktree:' + sdk]);
+    ['branch:release/stable', 'worktree:' + sdk]);
   assert.equal(await page.evaluate(() => document.querySelectorAll('#diffResultsContainer .diff-file-card').length), 1);
   await capture('稳定版工作区差异');
+  // 最容易漏掉的是目录路径没变而实际目标分支已变，此时已打开的自动 Diff 也要同步。
+  await git(sdk, 'switch', '-qc', 'task/change-target', 'release/dev');
+  await page.evaluate(() => refreshRepoItems());
+  assert.equal(await page.evaluate(() => document.querySelector('#diffResultsContainer').dataset.renderedBase), 'branch:release/dev');
+  await git(sdk, 'switch', '-q', 'task/sdk');
+  await git(repo, 'branch', '-D', '--', 'task/change-target');
+  await page.evaluate(() => refreshRepoItems());
+  assert.equal(await page.evaluate(() => document.querySelector('#diffResultsContainer').dataset.renderedBase), 'branch:release/stable');
   await click('#newMrBtn');
   const mrPair = () => page.evaluate(() => ['Source', 'Target'].map(side => document.getElementById('mr' + side + 'Select').value));
   assert.deepEqual(await mrPair(), ['branch:task/sdk', 'branch:release/stable']);
@@ -107,9 +221,10 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   await wait(() => document.querySelector('#commitsDrawerMeta').textContent.includes('领先 release/stable 1 个提交'));
   await click('#commitsDrawer [data-action="close-commits-drawer"]');
   await chooseRef('Target', 'task/A08 (');
-  await wait(dev => document.querySelector('#diffBaseSelect').value === 'worktree:' + dev, dev);
+  await wait(() => document.querySelector('#diffBaseSelect').value === 'branch:release/dev');
   await chooseRef('Base', '[Main]');
   await chooseRef('Target', 'task/sdk (');
+  await page.evaluate(() => refreshRepoItems());
   assert.equal(await page.evaluate(() => document.querySelector('#diffBaseSelect').value), 'worktree:' + repo,
     '手选的基准不能因修改对比对象被覆盖');
   await click('#tabOverview');
@@ -122,14 +237,59 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   await wait(() => document.querySelector('#commitsDrawerMeta').textContent.includes('领先 release/dev 0 个提交'));
   await click('#commitsDrawer [data-action="close-commits-drawer"]');
 
+  // 模拟外部工具切换已锁定目录。新任务按改动排到开发版组内最前，稳定版只剩未检出的分支和它的派生项。
+  const longName = 'task/maintenance-sdk-' + 'long-branch-name-'.repeat(6) + 'qa';
+  const dirtyFile = path.join(stable, '尚未提交.txt');
+  await git(stable, 'switch', '-qc', longName, 'release/dev');
+  await fs.writeFile(dirtyFile, '用于检查改动优先级');
+  await page.evaluate(() => refreshRepoItems());
+  assert.deepEqual(await groups(), [
+    ['main', 'main'], ['release/dev', 'release/dev', longName, 'task/A08'],
+    ['release/stable', 'task/sdk'], [':pending', 'task/unknown']
+  ]);
+  const stableRow = '#brList [data-branch="release/stable"]';
+  assert.equal(await page.evaluate(sel => document.querySelector(sel).dataset.isBase, stableRow), 'true');
+  assert.equal(await page.evaluate(sel => !!document.querySelector(sel + ' [data-action="br-del"]'), stableRow), false);
+  for (const width of [960, 1024, 1280, 1728]) {
+    await app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setSize(w, 960), width);
+    await wait(w => window.innerWidth === w, width);
+    await checkControls();
+    if (width === 1024 || width === 1728) await capture(`长分支与分组-${width}`);
+  }
+  await change('#baseFilter', 'release/stable');
+  assert.deepEqual(await groups(), [['release/stable', 'task/sdk']]);
+  await click('#wtList [data-branch="task/sdk"] [data-action="wt-diff-vs-main"]');
+  await wait(() => document.querySelector('#diffResultsContainer .diff-file-path')?.textContent.includes('sdk.txt'));
+  assert.equal(await page.evaluate(() => document.querySelector('#diffBaseSelect').value), 'branch:release/stable');
+  await click('#tabOverview');
+  await change('#baseFilter', '');
+  await fs.unlink(dirtyFile);
+  await git(stable, 'switch', '-q', 'release/stable');
+  await git(repo, 'branch', '-D', '--', longName);
+  await page.evaluate(() => refreshRepoItems());
+  // 本地分支侧独立标记和取消基准，既不需要检出，也不能打开删除入口。
+  const free = '#brList [data-branch="free/dev"]';
+  await change(free + ' select', ':base');
+  await wait(sel => document.querySelector(sel)?.dataset.isBase === 'true', free);
+  assert.ok((await groups('brList')).some(row => row[0] === 'free/dev'));
+  assert.equal(await page.evaluate(sel => !!document.querySelector(sel + ' [data-action="br-del"]'), free), false);
+  await click(free + ' [data-action="br-unset-base"]');
+  await wait(sel => document.querySelector(sel)?.dataset.isBase === 'false', free);
+  assert.ok(!(await groups('brList')).some(row => row[0] === 'free/dev'));
+
   // 同一分支的两个入口要同步改变，手选失效时不能悄悄改按主干清理。
   const choice = '#wtList [data-branch="task/unknown"] select';
   const lock = '#wtList [data-branch="release/dev"] [data-action="wt-lock-toggle"]';
   await change(choice, 'release/dev');
   await wait(() => document.querySelector('#brList [data-branch="task/unknown"] select')?.value === 'release/dev');
+  assert.deepEqual(await groups(), [
+    ['main', 'main'], ['release/dev', 'release/dev', 'task/A08', 'task/unknown'],
+    ['release/stable', 'release/stable', 'task/sdk']
+  ]);
   const toggle = '#wtList [data-branch="release/dev"] [data-action="wt-base-toggle"]';
   await click(toggle);
   await wait(sel => document.querySelector(sel)?.getAttribute('aria-pressed') === 'false', toggle);
+  await checkControls();
   assert.ok(await page.evaluate(sel => document.querySelector(sel).textContent.includes('已加锁'), lock));
   assert.ok(await page.evaluate(() => document.querySelector('#wtList [data-branch="task/unknown"] .base-pending') !== null));
   await click(toggle);
@@ -142,6 +302,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   assert.equal(await page.evaluate(sel => document.querySelector(sel).value, choice), 'release/dev');
   await change('#brList [data-branch="task/unknown"] select', '');
   await wait(sel => document.querySelector(sel).value === '', choice);
+  assert.deepEqual((await groups()).at(-1), [':pending', 'task/unknown']);
   await click('#tabRemote');
   await wait(() => document.querySelector('#localBranchList [data-local-branch="task/sdk"]')?.textContent.includes('release/stable'));
   await click('#tabOverview');
