@@ -80,18 +80,17 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
         return rect.top + rect.height / 2;
       };
       const toggles = [...document.querySelectorAll('.base-switch')].filter(el => el.offsetWidth);
-      const errors = toggles.flatMap(button => ['span', '.base-switch-track', '.base-switch-thumb'].map(selector =>
+      const errors = toggles.flatMap(button => ['span', 'svg'].map(selector =>
         Math.abs(center(button) - center(button.querySelector(selector)))));
       const invalidSwitches = toggles.filter(button => {
         const row = button.closest('.list-item');
-        const track = button.querySelector('.base-switch-track').getBoundingClientRect();
-        const thumb = button.querySelector('.base-switch-thumb').getBoundingClientRect();
+        const icon = button.querySelector('svg[aria-hidden="true"]')?.getBoundingClientRect();
         const on = row.dataset.isBase === 'true';
         return !button.matches('button[role="switch"]') || button.getAttribute('aria-checked') !== String(on)
-          || button.textContent.trim() !== '基准分支' || button.querySelector('svg, select') || button.hasAttribute('aria-haspopup')
-          || !button.getAttribute('aria-label')?.includes(row.dataset.branch) || !thumb.width
-          || track.right !== button.getBoundingClientRect().right
-          || (on ? thumb.right !== track.right - 2 : thumb.left !== track.left + 2);
+          || button.textContent.trim() !== (on ? '基准分支' : '设为基准') || button.hasAttribute('aria-haspopup')
+          || !button.getAttribute('aria-label')?.includes(row.dataset.branch)
+          || icon?.width !== 12 || icon.height !== 12 || button.children.length !== 2
+          || icon.right > button.querySelector('span').getBoundingClientRect().left;
       }).map(button => button.outerHTML);
       const roleLayout = toggles.filter(button => button.dataset.action === 'wt-base-toggle').map(button => {
         const row = button.closest('.list-item');
@@ -101,7 +100,10 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
         return {
           checked: button.getAttribute('aria-checked'), height: row.offsetHeight, tagsHeight: row.querySelector('.item-tags').offsetHeight,
           widthOffset: rect.width - lock.getBoundingClientRect().width,
-          rightOffset: button.querySelector('.base-switch-track').getBoundingClientRect().right - lock.getBoundingClientRect().right,
+          rightOffset: rect.right - lock.getBoundingClientRect().right,
+          iconOffset: button.querySelector('svg').getBoundingClientRect().left - lock.querySelector('svg').getBoundingClientRect().left,
+          styleDiff: ['height', 'borderRadius', 'borderWidth', 'padding', 'gap', 'fontSize', 'fontWeight']
+            .filter(prop => getComputedStyle(button)[prop] !== getComputedStyle(lock)[prop]),
           centerOffset: center(button) - center(branch),
           overlap: rect.left < branch.getBoundingClientRect().right || rect.top < lock.getBoundingClientRect().bottom,
           cleanBase: row.dataset.isBase === 'true' && !row.querySelector('[data-action="wt-uncommitted-diff"]')
@@ -116,7 +118,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
       const branchOffsets = toggles.filter(button => button.dataset.action === 'br-base-toggle').map(button => {
         const row = button.closest('.list-item');
         const top = row.querySelector('.branch-occupancy') || row.querySelector('.item-header-row');
-        return Math.max(Math.abs(top.getBoundingClientRect().right - button.querySelector('.base-switch-track').getBoundingClientRect().right),
+        return Math.max(Math.abs(top.getBoundingClientRect().right - button.getBoundingClientRect().right),
           Math.abs(center(button) - center(row.querySelector('.latest-commit'))));
       });
       if (paired) {
@@ -138,11 +140,13 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
       };
     });
     assert.ok(layout.count > 0);
-    assert.deepEqual(layout.invalidSwitches, [], '基准开关须保持固定名称，滑块位置和读屏状态与实际身份一致');
-    assert.equal(layout.error, 0, '基准开关的文字、轨道和滑块都应垂直居中');
+    assert.deepEqual(layout.invalidSwitches, [], '基准按钮应左图右文，文案和读屏状态与实际身份一致');
+    assert.equal(layout.error, 0, '基准按钮的文字和旗帜图标都应垂直居中');
     for (const role of layout.roleLayout) {
+      assert.deepEqual(role.styleDiff, [], '锁和基准按钮共用尺寸、字重、边框和间距');
       assert.equal(role.widthOffset, 0, '锁和基准开关等宽');
       assert.equal(role.rightOffset, 0, '基准控件与上方的锁右边缘对齐');
+      assert.equal(role.iconOffset, 0, '旗帜与上方的锁图标应在同一列');
       assert.equal(role.centerOffset, 0, '基准控件与分支名称垂直居中');
       assert.equal(role.overlap, false, '长分支名称不得遮挡基准控件或锁');
       if (role.cleanBase) assert.equal(role.tagsHeight, 0, '无修改的基准工作区不应多占一行');
@@ -324,7 +328,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   await switchState(true);
   assert.match(await page.evaluate(() => window.lastConfirm), /release\/dev.*取消基准身份/);
   await page.evaluate(() => { window.cancelAction = false; });
-  await click(toggle + ' .base-switch-track');
+  await page.evaluate(sel => document.querySelector(sel + ' svg').dispatchEvent(new MouseEvent('click', { bubbles: true })), toggle);
   await switchState(false);
   const switchedOff = await checkControls();
   assert.ok(switchedOff.roleLayout.some(role => role.checked === 'false'));
