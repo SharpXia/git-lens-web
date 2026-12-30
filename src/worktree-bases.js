@@ -30,6 +30,7 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
   // 失联版本只能用来排除误配。独立版本仍可正常识别，不因其它目录失联而全部失效。
   references.push(...missing.filter(wt => wt.head && !/^0+$/.test(wt.head)));
   let origins;
+  let timelines;
   const distances = new Map();
   const decisions = new Map();
 
@@ -62,7 +63,7 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
       if (ref.startsWith('refs/heads/') && message.startsWith('branch: Created from ')) {
         const branch = ref.slice('refs/heads/'.length);
         const from = message.slice('branch: Created from '.length).replace(/^refs\/heads\//, '');
-        if (!created.has(branch)) created.set(branch, { head, from, time });
+        if (!created.has(branch)) created.set(branch, { head, from, time: Number(time) });
       } else if (ref === 'HEAD' || ref.endsWith('/HEAD')) {
         const move = message.match(/^checkout: moving from (\S+) to (\S+)$/);
         if (!move) continue;
@@ -80,20 +81,66 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
     return created;
   }
 
-  // 只统计起点一侧的独有提交。基准分叉后可能已向前演进很远，把它的提交数
-  // 加进距离反而会偏向更新较慢的版本。多条分支共用起点时只遍历一次提交图。
-  function nearestBase(point) {
-    if (!distances.has(point)) {
-      distances.set(point, Promise.all(references.map(async base => {
-        const count = Number(await git(['rev-list', '--count', `${base.head}..${point}`, '--']));
-        return { base, count };
-      })).then(ranked => {
-        ranked.sort((a, b) => a.count - b.count);
-        if (!Number.isFinite(ranked[0]?.count) || ranked[0].count === ranked[1]?.count) return null;
-        return ranked[0].base;
-      }).catch(() => null));
+  // 一次性取各基准实际移动的时间。提交时间不等于切换、合并或快进的时间，
+  // 用 ref@{日期} 还会在日志不够早时静默返回最早的一条，不能据此还原当时的版本。
+  async function readTimelines() {
+    const log = await git([
+      'reflog', 'show', '--date=raw', '--format=%H%x00%gD',
+      ...references.map(base => `refs/heads/${base.branch}`), '--'
+    ]);
+    const history = new Map();
+    for (const line of log.split('\n')) {
+      const [head, selector] = line.split('\0');
+      const match = selector?.match(/^refs\/heads\/(.+)@\{(\d+) [+-]\d+\}$/);
+      if (!match) continue;
+      const [, branch, time] = match;
+      if (!history.has(branch)) history.set(branch, []);
+      history.get(branch).push({ head, time: Number(time) });
     }
-    return distances.get(point);
+    return history;
+  }
+
+  async function snapshotAt(time, created) {
+    timelines ||= readTimelines().catch(() => new Map());
+    const history = await timelines;
+    const snapshot = [];
+    for (const base of references) {
+      // 后来才创建的版本不是当时的候选。缺失早期日志则不能把缺席当作排除证据。
+      if (created.get(base.branch)?.time > time) continue;
+      const heads = new Set();
+      for (const entry of history.get(base.branch) || []) {
+        if (entry.time > time) continue;
+        heads.add(entry.head);
+        // reflog 只有秒精度。同秒内可能连续切换多次，要连同该秒前的最后一个位置一起考虑。
+        if (entry.time < time) break;
+      }
+      if (!heads.size) return null;
+      snapshot.push({ base, heads: [...heads] });
+    }
+    return snapshot.length ? snapshot : null;
+  }
+
+  // 只沿创建点的第一父链计算距离。集成分支可能已合并其它版本，大量侧线提交
+  // 不能盖过它原来的开发线。多个分支共用同一对提交时只遍历一次提交图。
+  function distance(head, point) {
+    if (head === point) return 0;
+    const key = `${head}\0${point}`;
+    if (!distances.has(key)) {
+      distances.set(key, git(['rev-list', '--first-parent', '--count', `${head}..${point}`, '--']).then(Number));
+    }
+    return distances.get(key);
+  }
+
+  async function nearestBase(point, snapshot) {
+    const ranked = await Promise.all(snapshot.map(async ({ base, heads }) => ({
+      base,
+      count: heads.includes(point) ? 0 : Math.min(...await Promise.all(heads.map(head => distance(head, point))))
+    })));
+    ranked.sort((a, b) => a.count - b.count);
+    if (!Number.isFinite(ranked[0]?.count) || ranked[0].count === ranked[1]?.count) return null;
+    // 只有一个更早的基准且不含起点时，不能把孤立历史直接判成它的派生分支。
+    if (ranked.length === 1 && references.length > 1 && ranked[0].count > 0) return null;
+    return ranked[0].base;
   }
 
   async function infer(branch, head) {
@@ -113,13 +160,15 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
     // 删除后重建等情况造成循环。HEAD 和裸 SHA 不包含工作区身份。
     const seen = new Set();
     let parent = branch;
-    let point = null;
+    let fork = null;
     while (parent && !seen.has(parent)) {
       seen.add(parent);
       const origin = created.get(parent);
       if (!origin) break;
-      point ||= origin.head;
+      fork = origin;
       parent = origin.from;
+      // 后来删除再重建的同名分支不再是原父分支，不能继承它的新来源或手选关系。
+      if (created.get(parent)?.time > origin.time) break;
       if (byBranch.has(parent)) return result(byBranch.get(parent), 'fork');
       if (unavailable.has(parent)) return result(fallback, 'missing');
       if (parent === 'HEAD' || /^[0-9a-f]{7,64}$/i.test(parent)) break;
@@ -130,9 +179,12 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
     }
     if (!references.length) return result(fallback, 'missing');
     if (references.length === 1 && !fallback.head) return result(references[0], 'ambiguous');
-    const base = await nearestBase(point || head || `refs/heads/${branch}`);
+    const snapshot = fork && await snapshotAt(fork.time, created);
+    const candidates = snapshot || references.map(base => ({ base, heads: [base.head] }));
+    // 历史只决定分支身份。所有下游对比和清理复核都使用该分支本轮的最新提交。
+    const base = await nearestBase(fork?.head || head || `refs/heads/${branch}`, candidates).catch(() => null);
     if (base && unavailable.has(base.branch)) return result(fallback, 'missing');
-    if (base) return result(base, point ? 'fork-point' : 'history');
+    if (base) return result(base, snapshot ? 'fork-time' : fork ? 'fork-point' : 'history');
     // 并列时主区仅用于临时查看 Diff，不能以该推测给出安全清理结论。
     return result(fallback, 'ambiguous');
   }
