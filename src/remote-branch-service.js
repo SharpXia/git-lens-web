@@ -17,7 +17,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isGitRepo, readWorktreeList, detectMainBranch, getComparisonContext, verifyCleanupCandidate } from './git-inspector.js';
+import { isGitRepo, readWorktreeList, getComparisonContext, verifyCleanupCandidate } from './git-inspector.js';
 
 const exec = promisify(execFile);
 
@@ -467,15 +467,16 @@ export async function getLastFetchTime(repoPath) {
  * 本地主干同名的远端分支，保证 origin/main 这类主干在任何情况下都不会被误删。
  * @param {string} normalizedRepo - 归一化仓库路径
  * @param {string} remote - 远端名
+ * @param {string} [mainBranch] - 当前快照的主基准
  * @returns {Promise<Set<string>>} 保护分支短名集合
  */
-async function resolveProtectedRemoteBranches(normalizedRepo, remote) {
+async function resolveProtectedRemoteBranches(normalizedRepo, remote, mainBranch) {
   const protectedSet = new Set();
   const headRef = (await tryGit(normalizedRepo, ['symbolic-ref', '-q', `refs/remotes/${remote}/HEAD`])).stdout.trim();
   if (headRef.startsWith(`refs/remotes/${remote}/`)) {
     protectedSet.add(headRef.slice(`refs/remotes/${remote}/`.length));
   } else {
-    protectedSet.add(await detectMainBranch(normalizedRepo));
+    protectedSet.add(mainBranch || (await getComparisonContext(normalizedRepo)).mainBranch);
   }
   return protectedSet;
 }
@@ -521,7 +522,7 @@ export async function listRemoteBranches(repoPath) {
   // 每个远端只探测一次保护分支集合，供删除入口决定是否展示/放行
   const remotesList = [...new Set(rawRefs.map(ref => ref.refname.split('/')[2]))];
   const protectedByRemote = new Map(
-    await Promise.all(remotesList.map(async remote => [remote, await resolveProtectedRemoteBranches(normalizedRepo, remote)]))
+    await Promise.all(remotesList.map(async remote => [remote, await resolveProtectedRemoteBranches(normalizedRepo, remote, mainBranch)]))
   );
 
   // 每条远端分支的对比统计相互独立，可并发；rev-list 无共同祖先时会失败，按 null 降级
@@ -711,9 +712,12 @@ export async function deleteLocalBranch({ repoPath, branch, force = false, expec
   const normalizedRepo = await resolveRepoPath(repoPath);
   await validateRefFormat(branch, '分支名', normalizedRepo);
 
-  const { mainBranch, worktrees, resolve } = await getComparisonContext(normalizedRepo);
+  const { mainBranch, worktrees, resolve, bases } = await getComparisonContext(normalizedRepo);
   if (branch === mainBranch) {
     throw httpError(`「${branch}」是主分支，不允许删除`, 409);
+  }
+  if (bases.some(base => base.branch === branch)) {
+    throw httpError(`「${branch}」是基准分支，请先取消基准身份`, 409);
   }
   const exists = await tryGit(normalizedRepo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
   if (!exists.ok) {

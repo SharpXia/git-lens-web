@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { canUseAsBase, createBaseResolver } from './worktree-bases.js';
+import { rememberBaseBranches } from './base-branch-store.js';
 
 const exec = promisify(execFile);
 
@@ -302,6 +303,7 @@ async function readBaseSettings(repoPath) {
   if (!config.ok && config.code !== 1) throw new Error('无法读取分支的本地比较基准配置');
   const overrides = new Map();
   const disabled = new Set();
+  const pinned = new Set();
   for (const record of config.stdout.split('\0')) {
     const split = record.indexOf('\n');
     if (split < 0) continue;
@@ -310,8 +312,9 @@ async function readBaseSettings(repoPath) {
     const branch = key.slice('branch.'.length, key.lastIndexOf('.'));
     if (key.endsWith('.gitlensbase')) overrides.set(branch, value);
     else if (value === 'false') disabled.add(branch);
+    else if (value === 'true') pinned.add(branch);
   }
-  return { overrides, disabled };
+  return { overrides, disabled, pinned };
 }
 
 async function writeBaseSetting(repoPath, key, value) {
@@ -329,15 +332,39 @@ async function writeBaseSetting(repoPath, key, value) {
  * @returns {Promise<object>} 当前登记信息、主分支、基准解析和比较方法
  */
 export async function getComparisonContext(repoPath) {
-  const [worktrees, { overrides, disabled }] = await Promise.all([readWorktreeList(repoPath), readBaseSettings(repoPath)]);
-  for (const wt of worktrees) {
-    wt.baseDisabled = !wt.isMain && disabled.has(wt.branch);
-    wt.canToggleBase = !wt.isMain && canUseAsBase(wt);
+  const [worktrees, { overrides, disabled, pinned }, refs] = await Promise.all([
+    readWorktreeList(repoPath), readBaseSettings(repoPath),
+    runGit(repoPath, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/'])
+  ]);
+  const heads = new Map(refs.split('\n').filter(Boolean).map(line => line.split('\0')));
+  // 首次打开游离的主目录时也要记下已确认的本地默认分支，否则下次检出的任务会被当成主基准。
+  const initial = worktrees[0].branch || await detectMainBranch(repoPath, worktrees);
+  const registration = await rememberBaseBranches(worktrees, { defaultBranch: heads.has(initial) ? initial : null });
+  // 原主基准被外部删除后，保留缺失状态，避免将主目录此刻检出的任务擅自提升为主基准。
+  const mainBranch = registration.primary || initial;
+  const defaultHead = heads.get(mainBranch) || null;
+  const locks = new Map(registration.locks.map(lock => [lock.path, lock.branch]));
+  const holders = new Map(worktrees.filter(wt => wt.branch).map(wt => [wt.branch, wt]));
+  const automatic = new Set(locks.values());
+  const bases = [];
+  const missing = [];
+  // 基准是 refs/heads 下的分支。原目录换分支、游离或在其它目录重新检出都不迁移身份。
+  const names = new Set([mainBranch, registration.primary, ...automatic, ...pinned]);
+  for (const branch of names) {
+    if (!branch || (branch !== mainBranch && disabled.has(branch))) continue;
+    const holder = holders.get(branch);
+    const head = heads.get(branch);
+    const available = holder?.existsOnDisk && !holder.isPrunable && !holder.bare;
+    const base = { branch, head, path: available ? holder.path : null };
+    if (!head || (holder && !available && !pinned.has(branch))) missing.push(base);
+    else bases.push(base);
   }
-  const mainBranch = await detectMainBranch(repoPath, worktrees);
-  const defaultHead = worktrees[0]?.branch ? null
-    : await runGit(repoPath, ['rev-parse', '--verify', `refs/heads/${mainBranch}`]).catch(() => null);
-  const resolver = createBaseResolver({ worktrees, mainBranch, defaultHead, overrides, git: args => runGit(repoPath, args) });
+  for (const wt of worktrees) {
+    wt.lockBaseBranch = locks.get(wt.path) || null;
+    wt.baseDisabled = disabled.has(wt.branch);
+    wt.canToggleBase = !wt.isMain && wt.branch !== mainBranch && canUseAsBase(wt);
+  }
+  const resolver = createBaseResolver({ bases, missing, mainBranch, defaultHead, overrides, git: args => runGit(repoPath, args) });
   const comparisons = new Map();
   const historyCache = new Map();
   function compare(baseBranch, ref) {
@@ -347,7 +374,7 @@ export async function getComparisonContext(repoPath) {
     }
     return comparisons.get(key);
   }
-  return { ...resolver, worktrees, mainBranch, compare };
+  return { ...resolver, worktrees, mainBranch, compare, automatic };
 }
 
 /**
@@ -387,12 +414,40 @@ export async function setWorktreeBase({ repoPath, worktreePath, branch, enabled 
     throw Object.assign(new Error('工作区或基准参数无效'), { statusCode: 400 });
   }
   const target = await toRealPathSafe(worktreePath);
-  const wt = (await readWorktreeList(repoPath)).find(item => item.branch === branch);
-  if (!wt || wt.isMain || !canUseAsBase(wt) || await toRealPathSafe(wt.path) !== target) {
+  const { worktrees, automatic } = await getComparisonContext(repoPath);
+  const wt = worktrees.find(item => item.branch === branch);
+  if (!wt?.canToggleBase || await toRealPathSafe(wt.path) !== target) {
     throw Object.assign(new Error('只能切换仍处于锁定状态且绑定该分支的附加工作区'), { statusCode: 409 });
   }
-  await writeBaseSetting(repoPath, `branch.${branch}.gitLensUseAsBase`, enabled ? '' : 'false');
+  await writeBaseSetting(repoPath, `branch.${branch}.gitLensUseAsBase`, enabled ? (automatic.has(branch) ? '' : 'true') : 'false');
   return { ok: true, branch, enabled };
+}
+
+/**
+ * 主基准只能由用户明确切换。其它本地分支可脱离工作区单独设为基准，也可取消。
+ * @param {{repoPath:string, branch:string, role:string}} params - 仓库、分支和目标身份
+ * @returns {Promise<object>} 已确认的分支与新身份
+ */
+export async function setBranchRole({ repoPath, branch, role }) {
+  if (typeof repoPath !== 'string' || !path.isAbsolute(repoPath) || !(await isGitRepo(repoPath))
+    || typeof branch !== 'string' || !branch || /[\0\r\n]/.test(branch) || !['primary', 'base', 'regular'].includes(role)) {
+    throw Object.assign(new Error('仓库、分支或身份参数无效'), { statusCode: 400 });
+  }
+  const { mainBranch, worktrees, automatic } = await getComparisonContext(repoPath);
+  if (!(await runGitResult(repoPath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).ok) {
+    throw Object.assign(new Error('指定的本地分支不存在'), { statusCode: 404 });
+  }
+  if (role === 'primary') {
+    if (worktrees[0].branch !== branch) {
+      throw Object.assign(new Error('主工作区的检出分支已变化，请刷新后再试'), { statusCode: 409 });
+    }
+    await rememberBaseBranches(worktrees, { primary: branch });
+  } else {
+    if (branch === mainBranch) throw Object.assign(new Error('请先选择另一条主基准分支'), { statusCode: 409 });
+    const value = role === 'base' ? 'true' : automatic.has(branch) ? 'false' : '';
+    await writeBaseSetting(repoPath, `branch.${branch}.gitLensUseAsBase`, value);
+  }
+  return { ok: true, branch, role };
 }
 
 /** 大仓库可能有数百条本地分支，限制同时启动的 Git 子进程数，并保留原列表顺序。 */
@@ -444,7 +499,7 @@ export async function getWorktrees(repoPath, context) {
   await mapGitItems(worktrees, async wt => {
     await loadWorktreeStatus(wt);
     Object.assign(wt, await resolve(wt.branch, wt.head));
-    const isBase = wt.isMain || wt.isBase;
+    const isBase = wt.isBase;
     const targetRef = wt.head || wt.branch;
     const comparison = !isBase && targetRef ? await compare(wt.baseHead || wt.baseBranch, targetRef) : null;
     wt.historyAheadCount = comparison?.historyAhead || 0;
@@ -1045,9 +1100,9 @@ export async function deleteBranch(repoPath, branchName, force = false, expected
     });
   } else {
     // 兼容尚未提交快照的旧版客户端。Git 可以阻止删除已检出的分支，但主区游离时仍需应用保护。
-    const { worktrees, mainBranch } = await getComparisonContext(repoPath);
-    if (branchName === mainBranch || worktrees.some(wt => wt.branch === branchName)) {
-      throw Object.assign(new Error('主分支和已检出的分支不能删除'), { statusCode: 409 });
+    const { worktrees, mainBranch, bases } = await getComparisonContext(repoPath);
+    if (branchName === mainBranch || bases.some(base => base.branch === branchName) || worktrees.some(wt => wt.branch === branchName)) {
+      throw Object.assign(new Error('基准分支和已检出的分支不能删除'), { statusCode: 409 });
     }
   }
   await runGit(repoPath, ['branch', '-D', '--', branchName]);
@@ -1167,7 +1222,7 @@ export async function createWorktree({ repoPath, worktreePath, branchMode, branc
       throw Object.assign(new Error(`起点引用「${ref}」不可解析（可用本地分支或「远端/分支」）`), { statusCode: 404 });
     }
     args.push(await checkBranchExists(repoPath, ref) ? `refs/heads/${ref}` : ref);
-  } else if (worktrees.some(wt => wt.isLocked && canUseAsBase(wt))) {
+  } else {
     // 在几个版本同头时，只记 HEAD 会永久丢失来源。把当前具名分支写进 Git 自己的创建记录。
     const branch = await runGit(repoPath, ['branch', '--show-current']);
     if (branch) args.push(`refs/heads/${branch}`);
@@ -1233,6 +1288,9 @@ export async function setWorktreeLock({ repoPath, worktreePath, lock, reason }) 
   } catch (err) {
     throw Object.assign(new Error(`${lock ? '上锁' : '解锁'}失败：${err.message}`), { statusCode: 409 });
   }
+  // 上锁与下一次界面刷新之间也可能切换分支，按本次操作时的检出记录登记。
+  target.isLocked = lock;
+  await rememberBaseBranches(worktrees);
   return { ok: true, worktreePath: target.path, locked: lock };
 }
 
@@ -1308,6 +1366,8 @@ export async function renameWorktreeDirectory({ repoPath, worktreePath, newName 
     }
   }
   const wasLocked = Boolean(target.isLocked);
+  // 移动目录时的临时解锁不等于用户主动解锁。此时检出的可能已是另一个版本的任务。
+  const previousLock = wasLocked && (await rememberBaseBranches(worktrees)).locks.find(lock => lock.path === fromPath);
   let unlocked = false;
   if (wasLocked) {
     try {
@@ -1340,6 +1400,9 @@ export async function renameWorktreeDirectory({ repoPath, worktreePath, newName 
         { statusCode: 409 }
       );
     }
+  }
+  if (previousLock) {
+    await rememberBaseBranches(await readWorktreeList(repoPath), { movedLock: { path: toPath, branch: previousLock.branch } });
   }
   return { ok: true, from: fromPath, to: toPath, moved: true, locked: wasLocked };
 }

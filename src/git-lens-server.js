@@ -6,11 +6,14 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createBaseBranchScope } from './base-branch-store.js';
 import {
   isGitRepo,
   readWorktreeList,
+  getComparisonContext,
   inspectRepository,
   setBranchBase,
+  setBranchRole,
   setWorktreeBase,
   getCleanupCandidates,
   verifyCleanupCandidate,
@@ -186,7 +189,7 @@ async function removeWorktreeWithBranch(repoPath, worktreePath, force, branchNam
     const snapshot = { ...expected, name: null, branch: branchName || '', path: worktreePath };
     await verifyCleanupCandidate(repoPath, snapshot, { manual: true });
   } else {
-    const worktrees = await readWorktreeList(repoPath);
+    const { worktrees, bases } = await getComparisonContext(repoPath);
     const comparableWorktreePath = await getComparablePath(worktreePath);
     let boundWorktree = null;
     for (const worktree of worktrees) {
@@ -195,8 +198,9 @@ async function removeWorktreeWithBranch(repoPath, worktreePath, force, branchNam
         break;
       }
     }
-    if (!boundWorktree || boundWorktree.isMain || boundWorktree.isLocked) {
-      throw new Error('主工作区、已加锁或未登记的工作区不能移除');
+    if (!boundWorktree || boundWorktree.isMain || boundWorktree.isLocked
+      || bases.some(base => base.branch === boundWorktree.branch)) {
+      throw new Error('主工作区、基准分支所在工作区、已加锁或未登记的工作区不能移除');
     }
     if (shouldDeleteBranch && (!branchName || boundWorktree.branch !== branchName)) {
       throw new Error('只能删除与该 Worktree 强绑定的非主分支');
@@ -339,6 +343,7 @@ export function createGitLensServer(options) {
   const config = normalizeOptions(options);
   const configDir = config.configDir;
   const configFilePath = path.join(configDir, 'config.json');
+  const withBaseBranches = createBaseBranchScope(configDir);
 
   // 显式传入 gitPath 时注入两块 Git 调用模块；未传入时保持模块默认
   // （GIT_LENS_GIT_PATH 环境变量 > 'git'），行为与既有部署完全一致。
@@ -646,7 +651,7 @@ export function createGitLensServer(options) {
   }
 
   const server = http.createServer((req, res) => {
-    handleRequest(req, res).catch(err => {
+    withBaseBranches(() => handleRequest(req, res)).catch(err => {
       // handler 自身不应抛错；兜底防止未捕获异常拖垮整个进程
       log('error', `请求处理发生未预期错误：${err && err.stack ? err.stack : err}`);
       if (!res.headersSent) sendJson(res, 500, { ok: false, error: '服务器内部错误' });
@@ -949,6 +954,10 @@ export function createGitLensServer(options) {
 
       if (pathname === '/api/worktree-base' && req.method === 'POST') {
         return sendJson(res, 200, await setWorktreeBase(await readJson()));
+      }
+
+      if (pathname === '/api/branch-role' && req.method === 'POST') {
+        return sendJson(res, 200, await setBranchRole(await readJson()));
       }
 
       // 基准选择按本地分支保存，同一仓库从任一工作区进入都能复用。

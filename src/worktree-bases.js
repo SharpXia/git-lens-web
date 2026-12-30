@@ -9,24 +9,21 @@ export function canUseAsBase(wt) {
 }
 
 /**
- * 一次仓库快照内的基准解析器。主工作区仍然唯一，锁只让有本地分支且在盘的
- * 附加工作区参与比较，不改变 Git 对主目录、移动和解锁的约束。
+ * 一次仓库快照内的基准解析器。基准由本地分支标识，路径只反映当前检出位置。
  * @param {object} options - 当前仓库快照
- * @param {Array<object>} options.worktrees - Git 登记的工作区和磁盘状态
+ * @param {Array<object>} options.bases - 可用的基准分支及其最新提交
+ * @param {Array<object>} options.missing - 暂不可用的基准
  * @param {string} options.mainBranch - 仓库默认分支
  * @param {Map<string,string>} options.overrides - 用户为本地分支指定的基准
  * @param {string|null} [options.defaultHead] - 主工作区游离时默认分支的提交
  * @param {(args: string[]) => Promise<string>} options.git - 在该仓库中执行 Git
  * @returns {{bases: Array<object>, resolve: Function}} 可用基准及按分支或游离提交查询的函数
  */
-export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHead, git }) {
-  const bases = worktrees.filter(wt => canUseAsBase(wt) && !wt.baseDisabled);
+export function createBaseResolver({ bases, missing = [], mainBranch, overrides, defaultHead, git }) {
   const byBranch = new Map(bases.map(wt => [wt.branch, wt]));
   const fallback = byBranch.get(mainBranch) || { branch: mainBranch, path: null, head: defaultHead };
-  const missing = worktrees.filter(wt => wt.isLocked && wt.branch && !wt.baseDisabled && !canUseAsBase(wt));
   const unavailable = new Set(missing.map(wt => wt.branch));
-  // 主区切到游离 HEAD 时，保留可解析的默认分支参与比较，但不能把游离目录作为它的路径。
-  const references = fallback.head && !fallback.path ? [...bases, fallback] : [...bases];
+  const references = fallback.head && !byBranch.has(mainBranch) ? [...bases, fallback] : [...bases];
   // 失联版本只能用来排除误配。独立版本仍可正常识别，不因其它目录失联而全部失效。
   references.push(...missing.filter(wt => wt.head && !/^0+$/.test(wt.head)));
   let origins;
@@ -37,6 +34,7 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
   function result(base, source, override = null) {
     return {
       isBase: source === 'self',
+      baseOrder: source === 'self' ? bases.indexOf(base) : undefined,
       baseBranch: base.branch,
       baseHead: base.head || null,
       baseWorktreePath: base.path,
@@ -114,10 +112,12 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
         // reflog 只有秒精度。同秒内可能连续切换多次，要连同该秒前的最后一个位置一起考虑。
         if (entry.time < time) break;
       }
-      if (!heads.size) return null;
-      snapshot.push({ base, heads: [...heads] });
+      // 某一条基准的日志过期不能使其它版本退回到合并后的状态。缺日志时仅将其
+      // 现有提交作为竞争证据，不能靠它覆盖其它基准在创建时刻的实际位置。
+      snapshot.push({ base, heads: heads.size ? [...heads] : [base.head], uncertain: !heads.size });
     }
-    return snapshot.length ? snapshot : null;
+    if (snapshot.length === references.length && snapshot.every(item => item.uncertain)) return null;
+    return snapshot;
   }
 
   // 只沿创建点的第一父链计算距离。集成分支可能已合并其它版本，大量侧线提交
@@ -132,12 +132,12 @@ export function createBaseResolver({ worktrees, mainBranch, overrides, defaultHe
   }
 
   async function nearestBase(point, snapshot) {
-    const ranked = await Promise.all(snapshot.map(async ({ base, heads }) => ({
-      base,
+    const ranked = await Promise.all(snapshot.map(async ({ base, heads, uncertain }) => ({
+      base, uncertain,
       count: heads.includes(point) ? 0 : Math.min(...await Promise.all(heads.map(head => distance(head, point))))
     })));
     ranked.sort((a, b) => a.count - b.count);
-    if (!Number.isFinite(ranked[0]?.count) || ranked[0].count === ranked[1]?.count) return null;
+    if (!Number.isFinite(ranked[0]?.count) || ranked[0].uncertain || ranked[0].count === ranked[1]?.count) return null;
     // 只有一个更早的基准且不含起点时，不能把孤立历史直接判成它的派生分支。
     if (ranked.length === 1 && references.length > 1 && ranked[0].count > 0) return null;
     return ranked[0].base;
