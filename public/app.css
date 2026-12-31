@@ -603,6 +603,19 @@ button:disabled {
   padding: 0 10px;
   white-space: nowrap;
 }
+#overviewGroupActions:not([hidden]) {
+  display: flex;
+  gap: 6px;
+}
+/* 两栏并排时优先保留分组操作和计数，单栏或放宽窗口后恢复排序提示。 */
+.panels:has(#overviewGroupActions:not([hidden])) .panel-header { container-type: inline-size; }
+@container (max-width: 520px) {
+  .overview-panel-note { display: none; }
+}
+@container (max-width: 420px) {
+  .overview-panel-controls { gap: 6px; }
+  .panel-header-action { padding: 0 6px; }
+}
 .list-item {
   padding: 12px 16px;
   border-bottom: 1px solid var(--border-muted);

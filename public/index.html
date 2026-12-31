@@ -152,6 +152,10 @@
         <div class="panel-header">
           <h2><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 工作区 <small class="overview-panel-note">组内改动优先</small></h2>
           <div class="overview-panel-controls">
+            <div id="overviewGroupActions" role="group" aria-label="基准分组" hidden>
+              <button type="button" class="btn-outline panel-header-action" data-action="toggle-overview-groups" data-expand="1" aria-controls="wtList brList" title="展开工作区和本地分支的所有分组">展开全部</button>
+              <button type="button" class="btn-outline panel-header-action" data-action="toggle-overview-groups" data-expand="0" aria-controls="wtList brList" title="收起工作区和本地分支的所有分组">收起全部</button>
+            </div>
             <button id="createWorktreeBtn" class="btn-outline panel-header-action" type="button" data-action="open-create-worktree" title="在指定目录基于指定分支创建新的 Worktree"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> 创建工作区</button>
             <span id="wtCountBadge" class="badge">0 个</span>
           </div>
