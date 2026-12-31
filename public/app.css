@@ -141,6 +141,15 @@ header {
   padding-bottom: 16px;
   border-bottom: 1px solid var(--border);
 }
+.header-path {
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  direction: rtl;
+}
 h1 {
   font-size: 20px;
   font-weight: 600;
@@ -246,12 +255,41 @@ h1 svg, .panel-header h2 svg, .commits-drawer-header h3 svg,
   margin-bottom: 20px;
   align-items: center;
 }
+.project-bar > label {
+  font-size: 13px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+/* 桌面最窄窗口仍保留同一行，长仓库名与搜索框共同让出右侧工具所需空间。 */
+@media (min-width: 960px) {
+  .project-bar {
+    display: grid;
+    grid-template-columns: max-content minmax(160px, 1.45fr) minmax(140px, 1fr) auto auto auto;
+  }
+  .project-bar .repo-picker-wrapper, .project-bar #searchInput {
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+  }
+}
 .cleanup-toolbar {
   display: flex;
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
   margin: -8px 0 20px;
+}
+.overview-base-filter:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-right: auto;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.overview-base-filter[hidden] { display: none; }
+.overview-base-filter select {
+  max-width: min(32vw, 340px);
 }
 select, button, input {
   background: var(--card-bg);
@@ -497,7 +535,7 @@ button:disabled {
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 16px;
+  gap: 24px;
   margin-bottom: 20px;
 }
 .metric-card {
@@ -603,14 +641,37 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
+  max-width: 100%;
   gap: 6px;
 }
 .item-tags .badge {
-  max-width: 380px;
+  max-width: min(100%, 380px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.item-base {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.item-base select {
+  max-width: min(100%, 320px);
+  min-width: 0;
+  padding: 0 6px;
+  height: var(--h-control-sm);
+  font-size: 12px;
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  border-color: var(--accent-border-soft);
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.item-base .base-pending { color: var(--warning); }
+.list-item[data-is-base="true"] .item-name > span:first-child { color: var(--success); }
 .item-path-box {
   display: inline-flex;
   align-items: center;
@@ -631,6 +692,8 @@ button:disabled {
   user-select: all;
 }
 .copy-path-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
   background: transparent;
   border: none;
   padding: 2px 4px;
@@ -647,6 +710,7 @@ button:disabled {
   border: none;
 }
 .item-desc {
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.4;
@@ -691,6 +755,191 @@ button:disabled {
 }
 .item-actions .btn-remove-wt {
   margin-top: auto;
+}
+
+/* 总览两栏采用相同的基准分组和操作列，不改变 MR 或分支管理页的列表布局。 */
+@media (min-width: 961px) {
+  /* 让浏览器按内容计算两侧共同的行高，避免测量 DOM 和固定像素高度造成的刷新跳动。 */
+  .panels.paired-groups { row-gap: 0; }
+  .paired-groups > .panel, .paired-groups .paired-rows {
+    display: grid;
+    grid-template-rows: subgrid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .paired-groups > .panel { grid-row: 1 / span var(--overview-tracks); }
+  .paired-groups > .panel:first-child { grid-column: 1; }
+  .paired-groups > .panel:last-child { grid-column: 2; }
+  .paired-groups #wtList, .paired-groups #brList,
+  .paired-groups .paired-rows .base-group-items:not([hidden]) { display: contents; }
+  .paired-groups .paired-rows { grid-row: span var(--group-span); }
+}
+.base-group + .base-group { border-top: 1px solid var(--border); }
+.base-group-heading {
+  display: flex;
+  width: 100%;
+  height: 34px;
+  gap: 8px;
+  padding: 0 16px;
+  background: var(--accent-soft);
+  border: 0;
+  border-bottom: 1px solid var(--border-muted);
+  border-radius: 0;
+  color: var(--accent-hover);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+.base-group-heading[hidden] { display: none; }
+.base-group-heading:hover { background: var(--card-alt); }
+.base-group-heading[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.base-group-count {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.base-group[data-group=":pending"] .base-group-heading {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.base-group :is(button, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.base-group .list-item {
+  gap: 14px;
+  align-items: flex-start;
+  padding-block: 12px;
+}
+.base-group .item-main { gap: 5px; }
+.base-group .item-header-row {
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  min-height: var(--h-control-sm);
+  min-width: 0;
+}
+.base-group .item-name { min-width: 0; }
+/* 名称和分支名共享同一列，锁和基准共享第二列。编辑图标单列，避免用偏移量补宽。 */
+.wt-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  gap: 5px 4px;
+  align-items: center;
+}
+.wt-identity .item-header-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  column-gap: inherit;
+}
+.wt-identity .wt-edit-btn { grid-column: 3; }
+.wt-identity .wt-branch:last-child { grid-column: 1 / -1; }
+.wt-identity > :is(.badge, .base-switch), .wt-identity .item-header-row > :is(.wt-lock-btn, .badge) {
+  grid-column: 2;
+  justify-self: stretch;
+  justify-content: center;
+  height: var(--h-lock);
+  padding: 0 6px;
+}
+.base-group .item-name > span:first-child, .branch-occupancy, .wt-branch svg { flex: none; }
+.base-group-name, .base-group .item-name > span:last-child, .wt-branch span,
+.base-group .item-path-text, .latest-commit {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.wt-branch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text);
+  font: 12px/18px var(--font-mono);
+}
+.wt-branch svg { color: var(--text-muted); }
+.base-group .item-tags { gap: 5px; min-width: 0; }
+.base-group .item-tags:empty { display: none; }
+/* 关闭后仍可在已加锁的分支行重新开启，比较对象选择器沿用独立的下拉控件。 */
+.branch-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.branch-summary > .badge { height: var(--h-lock); }
+.branch-summary .latest-commit { line-height: 16px; }
+.base-group .item-tags .badge, .base-group .item-base select, .base-group :is(.wt-lock-btn, .base-switch),
+.base-group .wt-edit-btn, .base-group .branch-occupancy {
+  height: var(--h-lock);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.base-group .item-tags .badge {
+  display: block;
+  padding: 0 6px;
+  line-height: calc(var(--h-lock) - 2px);
+}
+/* 锁和基准都是可直接切换的状态，两个入口共用尺寸、图标间距及未启用样式。 */
+.wt-lock-btn, .base-switch {
+  display: inline-grid;
+  grid-template-columns: auto 1fr;
+  flex: none;
+  min-width: 74px;
+  gap: 4px;
+  padding: 0 6px;
+  background: transparent;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+:is(.wt-lock-btn, .base-switch):hover { color: var(--text-bright); }
+.wt-lock-btn.locked {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: var(--warning-border-soft);
+}
+.base-switch[aria-checked="true"] {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: var(--success-border-soft);
+}
+:is(.wt-lock-btn.locked, .base-switch[aria-checked="true"]):hover { border-color: currentColor; }
+.base-group .item-tags button:hover { border-color: currentColor; }
+.base-group .item-base { min-width: 0; max-width: 100%; }
+.base-group .item-base select {
+  max-width: min(100%, 250px);
+  color: var(--text);
+  background: var(--card-alt);
+  border-color: var(--border);
+}
+.base-group .item-base select:hover { border-color: var(--accent); }
+.base-group .item-path-box {
+  height: 24px;
+  padding: 0 2px 0 7px;
+  width: 100%;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+/* 保留最能区分不同工作区的末尾目录名，复制按钮仍使用完整的原始路径。 */
+.base-group .item-path-text { flex: 1; direction: rtl; text-align: left; }
+.base-group .copy-path-btn { height: 20px; opacity: 1; }
+.base-group .item-alert { overflow-wrap: anywhere; max-width: 100%; }
+.base-group .item-actions, .base-group .item-actions-diff-group {
+  align-items: stretch;
+  gap: 6px;
+}
+.base-group .item-actions { width: 88px; }
+.base-group .item-actions button { justify-content: center; padding: 0 4px; }
+.base-group .item-actions .btn-remove-wt { margin-top: 0; }
+@media (max-width: 600px) {
+  .base-group .list-item { flex-direction: column; align-items: stretch; gap: 8px; }
+  .base-group .item-actions { width: 100%; flex-flow: row wrap; }
+  .base-group .item-actions-diff-group { display: contents; }
+  .base-group .item-actions button { flex: 1; }
 }
 .loading { color: var(--text-muted); padding: 32px; text-align: center; }
 
@@ -2502,40 +2751,7 @@ button:disabled {
   background: var(--danger-soft);
   border-color: var(--danger);
 }
-.wt-name-badge {
-  background: var(--accent-soft);
-  color: var(--accent-hover);
-  border: 1px solid var(--accent-border-soft);
-}
-/* Worktree 标题行内工具（上锁开关 + 别名编辑），与标题 y 轴居中 */
-.wt-title-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  /* 吸附在标题与徽标之后（左侧内容组末尾），不推到行尾最右 */
-  flex-shrink: 0;
-}
-.wt-lock-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  height: var(--h-lock);
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
-}
-.wt-lock-btn:hover { border-color: var(--border-strong); color: var(--text-bright); }
-.wt-lock-btn.locked {
-  background: var(--warning-soft);
-  color: var(--warning);
-  border-color: var(--warning-border-soft);
-}
+/* 工作区标题行内的别名编辑按钮。 */
 .wt-edit-btn {
   display: inline-flex;
   align-items: center;
@@ -4550,7 +4766,10 @@ html[data-theme="terminal-light"] {
 }
 
 /* ===== 主题切换器与自定义主题弹层 ===== */
-.header-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.header-left { display: flex; align-items: center; gap: 14px; flex: none; white-space: nowrap; }
+@media (max-width: 1100px) {
+  .header-left h1 .badge { display: none; }
+}
 .theme-switcher { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 /* 主题下拉：收起原生箭头（贴边且无法移位），用包装层伪元素画箭头留出右侧呼吸空间 */
 .theme-select-wrap { position: relative; display: inline-flex; min-width: 0; }

@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isGitRepo, getWorktrees } from './git-inspector.js';
+import { isGitRepo, readWorktreeList } from './git-inspector.js';
 import { normalizeRepoPath, loadMergeRequests, saveMergeRequests } from './merge-request-store.js';
 
 const exec = promisify(execFile);
@@ -272,7 +272,7 @@ async function performMerge(mr, reason) {
 
   // 前置 4：目标分支必须有实际检出它的本地 worktree——本地合并语义要求
   // 真实修改目标 worktree，没有 worktree 的分支无从下手
-  const worktrees = await getWorktrees(mr.repoPath);
+  const worktrees = await readWorktreeList(mr.repoPath);
   const targetWt = worktrees.find(w => w.branch === mr.targetBranch);
   if (!targetWt) {
     throw httpError(`目标分支 ${mr.targetBranch} 没有对应的本地 Worktree，无法执行合并`, 409);

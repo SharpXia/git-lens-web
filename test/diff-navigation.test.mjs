@@ -41,6 +41,10 @@ async function createFixture(root) {
   await fs.writeFile(path.join(repo, 'README.md'), '# 原说明\n');
   await git(repo, 'add', '.');
   await git(repo, 'commit', '-qm', '创建定位测试基准');
+  // App 启动时会自动 fetch。用同一隔离目录下的裸仓库承接刷新，保留对所有控制台警告的断言。
+  const origin = path.join(root, 'diff-origin.git');
+  await git(repo, 'clone', '--quiet', '--bare', repo, origin);
+  await git(repo, 'remote', 'add', 'origin', origin);
   await git(repo, 'worktree', 'add', '-qb', 'feature/find', target);
   const after = before.replace("'before'", "'committed'").replace('LocateToken old', 'LocateToken new');
   await fs.writeFile(path.join(target, 'src/m-modified.js'), after);
