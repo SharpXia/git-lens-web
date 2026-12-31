@@ -603,6 +603,19 @@ button:disabled {
   padding: 0 10px;
   white-space: nowrap;
 }
+#overviewGroupActions:not([hidden]) {
+  display: flex;
+  gap: 6px;
+}
+/* 两栏并排时优先保留分组操作和计数，单栏或放宽窗口后恢复排序提示。 */
+.panels:has(#overviewGroupActions:not([hidden])) .panel-header { container-type: inline-size; }
+@container (max-width: 520px) {
+  .overview-panel-note { display: none; }
+}
+@container (max-width: 420px) {
+  .overview-panel-controls { gap: 6px; }
+  .panel-header-action { padding: 0 6px; }
+}
 .list-item {
   padding: 12px 16px;
   border-bottom: 1px solid var(--border-muted);
@@ -821,7 +834,7 @@ button:disabled {
   min-width: 0;
 }
 .base-group .item-name { min-width: 0; }
-/* 名称和分支名共享同一列，锁和基准共享第二列。编辑图标单列，避免用偏移量补宽。 */
+/* 锁和基准共用第二列。标题行没有锁时，基准标记上移，分支名可用整行。 */
 .wt-identity {
   display: grid;
   grid-template-columns: minmax(0, 1fr) max-content max-content;
@@ -836,7 +849,7 @@ button:disabled {
 }
 .wt-identity .wt-edit-btn { grid-column: 3; }
 .wt-identity .wt-branch:last-child { grid-column: 1 / -1; }
-.wt-identity > :is(.badge, .base-switch), .wt-identity .item-header-row > :is(.wt-lock-btn, .badge) {
+.wt-identity > :is(.badge, .base-switch), .wt-identity .item-header-row > :is(.wt-lock-btn, .badge, .base-switch) {
   grid-column: 2;
   justify-self: stretch;
   justify-content: center;

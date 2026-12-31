@@ -1529,6 +1529,7 @@
       const brList = document.getElementById('brList');
       brList.innerHTML = `<div class="loading" style="color: var(--danger);">仓库列表加载失败：${escaped}</div>${retryButton}`;
       bindRetry(brList);
+      syncOverviewGroups();
       updateMetrics();
     }
 
@@ -1730,6 +1731,7 @@
       headerPath.textContent = headerPath.title = repoPath;
       document.getElementById('wtList').innerHTML = '<div class="loading">正在分析 Worktrees...</div>';
       document.getElementById('brList').innerHTML = '<div class="loading">正在分析分支...</div>';
+      syncOverviewGroups();
 
       try {
         const res = await fetch(`/api/inspect?path=${encodeURIComponent(repoPath)}`);
@@ -1851,12 +1853,32 @@
       while (parent.children.length > ordered.length) parent.lastElementChild.remove();
     }
 
-    // 两栏都是同一组检出分支时共享行轨道。分支侧若有额外的未检出项，只对齐组标题，
-    // 数量相差很大时则让两栏独立排版，避免在较短一侧留下大段空白。
-    function alignOverviewGroups() {
+    function applyGroupExpansion(group, expanded) {
+      group.firstElementChild.setAttribute('aria-expanded', String(expanded));
+      group.lastElementChild.hidden = !expanded;
+    }
+
+    // 两栏共用展开状态，只在所有匹配组更新后重排一次。
+    function setOverviewGroupsExpanded(expanded, key = null) {
+      for (const group of document.querySelectorAll('#viewOverview .base-group')) {
+        if (group.firstElementChild.hidden || (key !== null && group.dataset.group !== key)) continue;
+        applyGroupExpansion(group, expanded);
+      }
+      syncOverviewGroups();
+    }
+
+    function syncOverviewGroups() {
       const panels = document.querySelector('#viewOverview .panels');
       const left = [...document.querySelectorAll('#wtList .base-group')];
       const right = [...document.querySelectorAll('#brList .base-group')];
+      // 只统计实际显示标题的分组，包含仅在本地分支栏出现的基准。
+      const groups = [...left, ...right].filter(group => !group.firstElementChild.hidden);
+      const actions = document.getElementById('overviewGroupActions');
+      actions.hidden = new Set(groups.map(group => group.dataset.group)).size < 2;
+      actions.querySelector('[data-expand="1"]').disabled = !groups.some(group => group.lastElementChild.hidden);
+      actions.querySelector('[data-expand="0"]').disabled = !groups.some(group => !group.lastElementChild.hidden);
+
+      // 两栏检出分支相同时共享行轨道。若有额外的未检出项，按数量差决定是否只对齐组标题。
       const paired = left.length && left.length === right.length && left.every((group, i) => {
         const other = right[i];
         return group.dataset.group === other.dataset.group
@@ -1878,10 +1900,10 @@
       panels.style.setProperty('--overview-tracks', String(tracks));
     }
 
-    function renderOverviewGroups(id, items, reuse, worktreeGroups) {
+    function renderOverviewGroups(id, items, reuse, collapsedKeys, worktreeGroups) {
       const isWorktree = id === 'wtList';
       const container = document.getElementById(id);
-      const filtered = searchKeyword.trim() || overviewBase;
+      const filtered = Boolean(searchKeyword.trim() || overviewBase);
       if (!items.length) {
         const text = isWorktree ? (filtered ? '没有匹配的 Worktree' : '无任何独立 Worktree')
           : (filtered ? '没有匹配的分支' : '无本地分支');
@@ -1923,13 +1945,7 @@
           </button><div class="base-group-items"></div>`;
           const heading = section.firstElementChild;
           heading.addEventListener('click', () => {
-            const collapsed = heading.getAttribute('aria-expanded') === 'true';
-            for (const group of document.querySelectorAll('#viewOverview .base-group')) {
-              if (group.dataset.group !== key || group.firstElementChild.hidden) continue;
-              group.firstElementChild.setAttribute('aria-expanded', String(!collapsed));
-              group.lastElementChild.hidden = collapsed;
-            }
-            alignOverviewGroups();
+            setOverviewGroupsExpanded(heading.getAttribute('aria-expanded') !== 'true', key);
           });
         }
         const heading = section.firstElementChild;
@@ -1940,10 +1956,8 @@
         heading.title = key === ':pending' ? '归属待确认，暂不参与批量清理'
           : `${key === currentMainBranch ? '主基准' : '基准分支'} · ${key}，点击展开或收起`;
         // 主动搜索或切换筛选后，不能让命中项仍藏在原来折叠的组内。
-        if (!showHeaders || (!reuse && filtered)) {
-          heading.setAttribute('aria-expanded', 'true');
-          section.lastElementChild.hidden = false;
-        }
+        const expanded = !showHeaders || (!reuse && filtered) || !collapsedKeys.has(key);
+        applyGroupExpansion(section, expanded);
         if (isWorktree) {
           members.sort(compareWorktrees);
         } else {
@@ -2033,9 +2047,12 @@
       const worktrees = currentWorktrees.filter(worktreeMatchesCurrentFilter);
       const branches = currentBranches.filter(branchMatchesCurrentFilter);
       updateListCountBadges(worktrees.length, branches.length);
-      const worktreeGroups = renderOverviewGroups('wtList', worktrees, reuse);
-      renderOverviewGroups('brList', branches, reuse, worktreeGroups);
-      alignOverviewGroups();
+      // 搜索可能只命中其中一栏。重建两栏前按分支取一次快照，让恢复的同名分组沿用另一栏的状态。
+      const collapsedKeys = new Set(Array.from(document.querySelectorAll('#viewOverview .base-group-items[hidden]'),
+        items => items.parentElement.dataset.group));
+      const worktreeGroups = renderOverviewGroups('wtList', worktrees, reuse, collapsedKeys);
+      renderOverviewGroups('brList', branches, reuse, collapsedKeys, worktreeGroups);
+      syncOverviewGroups();
     }
 
     function updateListCountBadges(worktreeCount, branchCount) {
@@ -2203,10 +2220,10 @@
                   <span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
                   <span>${escapeHtml(displayName)}</span>
                 </div>
-                ${lockTool}${editTool}
+                ${lockTool || baseTool}${editTool}
               </div>
               <div class="wt-branch" title="${branchLabel}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg><span>${branchLabel}</span></div>
-              ${baseTool}
+              ${lockTool ? baseTool : ''}
             </div>
             <div class="item-tags">${tags.join(' ')}</div>
             <div class="item-path-box" title="${escapeHtml(wt.path)}">
@@ -8174,6 +8191,7 @@
       'app-confirm-alt': () => settleAppConfirm('alt'),
       'app-confirm-dismiss': () => settleAppConfirm('cancel'),
       /* Worktree 管理扩展：创建工作区弹层与别名编辑 */
+      'toggle-overview-groups': (el) => setOverviewGroupsExpanded(el.dataset.expand === '1'),
       'open-create-worktree': () => openCreateWorktreeModal(),
       'close-create-worktree-modal': () => closeCreateWorktreeModal(),
       'submit-create-worktree': () => submitCreateWorktree(),
