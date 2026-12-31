@@ -113,6 +113,12 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
       const widths = new Set(rows.flatMap(row => [...row.querySelectorAll('.item-actions button')].map(el => el.offsetWidth)));
       const headerOffset = rows.map(row => Math.abs(center(row.querySelector('.item-header-row')) - center(row.querySelector('.item-actions button'))));
       const rect = selector => document.querySelector(selector).getBoundingClientRect();
+      const panelHeader = document.querySelector('#overviewGroupActions').closest('.panel-header');
+      const create = rect('#createWorktreeBtn');
+      const alignedActions = [...panelHeader.querySelectorAll('#overviewGroupActions button')].every(button => {
+        const box = button.getBoundingClientRect();
+        return box.top === create.top && box.height === create.height && box.right < create.left;
+      });
       const paired = document.querySelector('.paired-groups') && innerWidth > 960;
       const groupOffsets = [];
       const branchOffsets = toggles.filter(button => button.dataset.action === 'br-base-toggle').map(button => {
@@ -135,6 +141,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
         groupOffset: Math.max(0, ...groupOffsets), groupLines: groupOffsets.length,
         branchOffset: Math.max(0, ...branchOffsets),
         headerOverlap: rect('.theme-switcher').right > rect('.header-path').left,
+        alignedActions, headerOverflow: panelHeader.scrollWidth - panelHeader.clientWidth,
         fieldOffset: Math.abs(rect('#repoPickerWrapper').left - rect('#baseFilter').left),
         widths: widths.size, overflow: rows.filter(row => row.scrollWidth > row.clientWidth).map(row => row.dataset.branch)
       };
@@ -155,6 +162,8 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
     assert.equal(layout.groupOffset, 0, '两栏基准标题和一一对应的检出分支行需要对齐');
     assert.equal(layout.branchOffset, 0, '本地分支的基准按钮与已检出标记右对齐，和摘要共用一行');
     assert.equal(layout.headerOverlap, false, '路径不得遮挡主题开关');
+    assert.ok(layout.alignedActions, '分组操作和创建工作区按钮应等高对齐');
+    assert.equal(layout.headerOverflow, 0, '分组操作不能将工作区计数挤出标题栏');
     assert.equal(layout.fieldOffset, 0, '仓库和基准选择器左边缘应对齐');
     assert.equal(layout.widths, 1, '操作按钮必须等宽');
     assert.deepEqual(layout.overflow, [], '长分支名、路径和工具按钮不得撑开列表');
@@ -204,6 +213,38 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   t.diagnostic('两个锁定工作区的基准控件布局 ' + JSON.stringify(initialLayout.roleLayout));
   await capture('三个版本基准');
   await captureWorktree('main', '主基准标题行');
+  const expandAll = '#overviewGroupActions [data-expand="1"]';
+  const collapseAll = '#overviewGroupActions [data-expand="0"]';
+  const checkGroupState = async (expanded = null) => {
+    const state = await page.evaluate(expanded => {
+      const actions = document.getElementById('overviewGroupActions');
+      const groups = [...document.querySelectorAll('#viewOverview .base-group')];
+      const errors = [];
+      for (const group of groups) {
+        const open = expanded === null || expanded.includes(group.dataset.group);
+        if (group.querySelector('.base-group-heading').getAttribute('aria-expanded') !== String(open)
+          || Boolean(group.querySelector('.list-item').offsetWidth) !== open) {
+          errors.push([group.parentElement.id, group.dataset.group]);
+        }
+      }
+      return {
+        visible: !!actions.offsetWidth, disabled: [...actions.querySelectorAll('button')].map(el => el.disabled), errors
+      };
+    }, expanded);
+    assert.deepEqual(state.errors, [], '两栏中每个分组的箭头和条目都应符合预期');
+    assert.ok(state.visible);
+    assert.deepEqual(state.disabled, [expanded === null, expanded?.length === 0]);
+  };
+  await checkGroupState();
+  await click(collapseAll);
+  await checkGroupState([]);
+  await page.evaluate(() => refreshRepoItems());
+  await checkGroupState([]);
+  await capture('收起全部');
+  await click('#brList [data-group="release/dev"] .base-group-heading');
+  await checkGroupState(['release/dev']);
+  await click(expandAll);
+  await checkGroupState();
   const devHeading = '#wtList [data-group="release/dev"] .base-group-heading';
   await click(devHeading);
   await page.evaluate(() => refreshRepoItems());
@@ -216,10 +257,23 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   }, value);
   await search('task/A08');
   assert.deepEqual(await groups(), [['release/dev', 'task/A08']]);
+  assert.equal(await page.evaluate(() => document.getElementById('overviewGroupActions').offsetWidth), 0);
   assert.equal(await page.evaluate(sel => document.querySelector(sel).getAttribute('aria-expanded'), devHeading), 'true');
   assert.equal(await page.evaluate(() => document.querySelector('#wtCountBadge').textContent), '1 / 6 个');
+  await search('找不到这个分支');
+  assert.equal(await page.evaluate(() => document.getElementById('overviewGroupActions').offsetWidth), 0);
+  await search('free/');
+  assert.deepEqual(await groups(), []);
+  const matchedBases = new Set((await groups('brList')).map(([key]) => key));
+  await click(collapseAll);
+  await checkGroupState([]);
+  // 清空搜索后，刚恢复的工作区也要沿用右侧同一分组的收起状态。
   await search('');
+  await checkGroupState((await groups()).map(([key]) => key).filter(key => !matchedBases.has(key)));
+  await click(expandAll);
+  await checkGroupState();
   await change('#baseFilter', 'release/stable');
+  assert.equal(await page.evaluate(() => document.getElementById('overviewGroupActions').offsetWidth), 0);
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#wtList .list-item')].map(el => el.dataset.branch)),
     ['release/stable', 'task/sdk']);
   assert.equal(await page.evaluate(() => document.querySelectorAll('#brList .list-item').length), 3);
@@ -287,7 +341,7 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   const stableRow = '#brList [data-branch="release/stable"]';
   assert.equal(await page.evaluate(sel => document.querySelector(sel).dataset.isBase, stableRow), 'true');
   assert.equal(await page.evaluate(sel => !!document.querySelector(sel + ' [data-action="br-del"]'), stableRow), false);
-  for (const width of [960, 1024, 1280, 1728]) {
+  for (const width of [960, 961, 1024, 1280, 1728]) {
     await app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setSize(w, 960), width);
     await wait(w => window.innerWidth === w, width);
     await checkControls();
