@@ -191,8 +191,19 @@ test('桌面多基准：筛选、快捷 Diff、手选、解锁刷新与批量清
   assert.ok(initialLayout.groupLines >= 5);
   assert.equal(initialLayout.count, 4, '两条基准分支的两个入口都使用开关');
   assert.equal(initialLayout.roleLayout.length, 2);
+  assert.ok(await page.evaluate(() => {
+    const identity = document.querySelector('#wtList [data-branch="main"] .wt-identity');
+    const badge = identity.querySelector('.item-header-row .badge');
+    const edit = identity.querySelector('.wt-edit-btn');
+    const branch = identity.querySelector('.wt-branch').getBoundingClientRect();
+    const center = el => el.getBoundingClientRect().top + el.offsetHeight / 2;
+    return badge?.textContent === '主基准' && badge.nextElementSibling === edit
+      && center(badge) === center(edit) && branch.top >= badge.getBoundingClientRect().bottom
+      && branch.width === identity.getBoundingClientRect().width;
+  }), '没有锁标记时，主基准与编辑按钮在标题行居中对齐，分支名独占下一行');
   t.diagnostic('两个锁定工作区的基准控件布局 ' + JSON.stringify(initialLayout.roleLayout));
   await capture('三个版本基准');
+  await captureWorktree('main', '主基准标题行');
   const devHeading = '#wtList [data-group="release/dev"] .base-group-heading';
   await click(devHeading);
   await page.evaluate(() => refreshRepoItems());
